@@ -1,20 +1,27 @@
-import { Context, Effect, HashSet, Schema } from 'effect';
+import { Context, HashSet, Schema, SchemaGetter, Semaphore } from 'effect';
 
 import type { StoreClient } from '../structures/StoreClient.js';
 
-export class RegistrationSemaphore extends Context.Tag('RegistrationSemaphore')<RegistrationSemaphore, Effect.Semaphore>() {}
+const GameIdSet = Schema.Array(Schema.Finite).pipe(
+  Schema.decodeTo(Schema.HashSet(Schema.Finite), {
+    decode: SchemaGetter.transform((values: ReadonlyArray<number>) => HashSet.fromIterable(values)),
+    encode: SchemaGetter.transform((set: HashSet.HashSet<number>) => Array.from(set)),
+  }),
+);
+
+export class RegistrationSemaphore extends Context.Service<RegistrationSemaphore, Semaphore.Semaphore>()('RegistrationSemaphore') {}
 
 export const GameContext = Schema.Struct({
   name: Schema.String,
-  appId: Schema.Number,
+  appId: Schema.Finite,
 });
 
 export type GameContext = Schema.Schema.Type<typeof GameContext>;
 
 export const PreferenceSchema = Schema.Struct({
   fetchFreeGames: Schema.optional(Schema.Boolean),
-  whitelistGameIds: Schema.optional(Schema.Array(Schema.Number)),
-  blacklistGameIds: Schema.optional(Schema.Array(Schema.Number)),
+  whitelistGameIds: Schema.optional(Schema.Array(Schema.Finite)),
+  blacklistGameIds: Schema.optional(Schema.Array(Schema.Finite)),
   family: Schema.optional(Schema.Array(Schema.String)),
 });
 
@@ -32,7 +39,7 @@ export const UserContext = Schema.Struct({
 export type UserContext = Schema.Schema.Type<typeof UserContext>;
 
 export const ConfigContext = Schema.Struct({
-  refreshGames: Schema.Number,
+  refreshGames: Schema.Finite,
   skipBannedGames: Schema.Boolean,
   ...PreferenceSchema.fields,
   users: Schema.Array(UserContext),
@@ -50,18 +57,18 @@ export const INITIAL_CONFIG: ConfigContext = {
   users: [],
 };
 
-export class ConfigStoreTag extends Context.Tag('@schemas/ConfigStore')<ConfigStoreTag, StoreClient<ConfigContext>>() {}
+export class ConfigStoreTag extends Context.Service<ConfigStoreTag, StoreClient<ConfigContext>>()('@schemas/ConfigStore') {}
 
 export const SessionContext = Schema.Struct({
-  lastLoop: Schema.Number,
-  lastPage: Schema.Number,
-  lastOwnGamesScan: Schema.Number,
-  lastFreeGamesScan: Schema.Number,
-  freeGameIds: Schema.HashSet(Schema.Number),
+  lastLoop: Schema.Finite,
+  lastPage: Schema.Finite,
+  lastOwnGamesScan: Schema.Finite,
+  lastFreeGamesScan: Schema.Finite,
+  freeGameIds: GameIdSet,
   freeGameList: Schema.Array(GameContext),
   forceRegister: Schema.Boolean,
   ownedGameList: Schema.Array(GameContext),
-  bannedGameIds: Schema.HashSet(Schema.Number),
+  bannedGameIds: GameIdSet,
 });
 
 export type SessionContext = Schema.Schema.Type<typeof SessionContext>;
@@ -81,10 +88,10 @@ export const INITIAL_SESSION: SessionContext = {
 export const getOwnedGameIds = (session: SessionContext): HashSet.HashSet<number> =>
   HashSet.fromIterable(session.ownedGameList.map((game) => game.appId));
 
-export class SessionStore extends Context.Tag('@schemas/SessionStore')<SessionStore, StoreClient<SessionContext>>() {}
+export class SessionStore extends Context.Service<SessionStore, StoreClient<SessionContext>>()('@schemas/SessionStore') {}
 
 export const UserStatus = Schema.Struct({
-  persona_state: Schema.NullOr(Schema.Number),
+  persona_state: Schema.NullOr(Schema.Finite),
   player_name: Schema.NullOr(Schema.String),
 });
 

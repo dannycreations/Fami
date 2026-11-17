@@ -27,7 +27,7 @@ export interface UserWorkflowState {
   readonly loggedOn: Deferred.Deferred<void, never>;
   readonly state: Ref.Ref<InternalState>;
   readonly setGamesPlayed: (appIds: number[]) => Effect.Effect<void>;
-  readonly reset: () => Effect.Effect<void>;
+  readonly reset: Effect.Effect<void>;
 }
 
 export const handleLoggedOn = (user: UserContext, steamClient: SteamClient, state: UserWorkflowState) =>
@@ -62,7 +62,7 @@ export const handleLoggedOn = (user: UserContext, steamClient: SteamClient, stat
     if (hasFamily) {
       yield* Effect.promise(() => steamClient.user.getPersonas([...user.family!]));
 
-      yield* Effect.forkDaemon(
+      yield* Effect.forkDetach(
         Effect.gen(function* () {
           while (true) {
             const s = yield* Ref.get(state.state);
@@ -108,7 +108,7 @@ export const handleSteamGuard = (user: UserContext, event: Extract<SteamEvent, {
       return;
     }
 
-    yield* Effect.async<void>((resume) => {
+    yield* Effect.callback<void>((resume) => {
       const rl = createInterface({ input: process.stdin, output: process.stdout });
       const prompt = `${user.username} Steam Guard${!event.domain ? ' App' : ''} Code: `;
 
@@ -147,7 +147,7 @@ const handleInvalidCredentials = (user: UserContext) =>
 
 export const handleError = (user: UserContext, error: Error & { eresult?: number }, state: UserWorkflowState) =>
   Effect.gen(function* () {
-    yield* state.reset();
+    yield* state.reset;
     yield* Effect.logError(chalk`{red ${user.username} disconnected}`, error);
 
     const eresult = error.eresult;

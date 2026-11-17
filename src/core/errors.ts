@@ -16,14 +16,16 @@ export class SteamError extends Data.TaggedError('SteamError')<SteamBaseError> {
 export class AuthError extends Data.TaggedError('AuthError')<SteamBaseError> {}
 
 export const isSteamErrorTimeout = (error: unknown) =>
-  isTimeoutError(error) || (isErrorLike(error) && error.message.toLowerCase().includes('timed out'));
+  isTimeoutError(error) ||
+  (isErrorLike<{ readonly message?: string }>(error) && typeof error.message === 'string' && error.message.toLowerCase().includes('timed out'));
 
-export const RetryTimeoutPolicy = Schedule.recurs(3).pipe(Schedule.whileInput(isSteamErrorTimeout));
+export const retryOnTimeout = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+  Effect.retry(effect, { schedule: Schedule.recurs(3), while: isSteamErrorTimeout });
 
 export const catchAndLogUnlessTimeout =
   <B>(prefix: string, defaultValue: B) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A | B, never, R> =>
-    Effect.catchAll(effect, (cause) => {
+    Effect.catch(effect, (cause) => {
       const isTimeout = isSteamErrorTimeout(cause);
 
       if (isTimeout) {

@@ -2,7 +2,7 @@ import { isObjectLike } from '@vegapunk/utilities/common';
 import { Cache, Context, Effect, HashSet, Layer } from 'effect';
 import SteamUser from 'steam-user';
 
-import { catchAndLogUnlessTimeout, FreeGameError, RetryTimeoutPolicy } from '../core/errors.js';
+import { catchAndLogUnlessTimeout, FreeGameError, retryOnTimeout } from '../core/errors.js';
 import { ConfigStoreTag, GameContext, getOwnedGameIds, RegistrationSemaphore, SessionStore, UserContext } from '../core/schemas.js';
 import { filterGames, getRateLimitSleep, getUserPreferences, nowMillis, parseAppIdsFromHtml } from '../core/utils.js';
 import { SteamClientTag } from '../services/SteamService.js';
@@ -10,10 +10,9 @@ import { HttpClientLayer, HttpClientTag, request } from '../structures/HttpClien
 
 const MAX_FREE_GAMES_BATCH = 50;
 
-export class FreeGamesPageCacheTag extends Context.Tag('@helpers/FreeGamesPageCache')<
-  FreeGamesPageCacheTag,
-  Cache.Cache<number, string, FreeGameError>
->() {}
+export class FreeGamesPageCacheTag extends Context.Service<FreeGamesPageCacheTag, Cache.Cache<number, string, FreeGameError>>()(
+  '@helpers/FreeGamesPageCache',
+) {}
 
 const fetchSearchPage = (page: number): Effect.Effect<string, FreeGameError, HttpClientTag> =>
   request<string>({
@@ -29,11 +28,11 @@ const fetchSearchPage = (page: number): Effect.Effect<string, FreeGameError, Htt
     retry: -1,
   }).pipe(
     Effect.mapError((cause) => new FreeGameError({ message: 'Failed to fetch HTML', cause })),
-    Effect.retry(RetryTimeoutPolicy),
+    retryOnTimeout,
     Effect.map((res) => res.body),
   );
 
-export const FreeGamesPageCacheLayer = Layer.scoped(
+export const FreeGamesPageCacheLayer = Layer.effect(
   FreeGamesPageCacheTag,
   Cache.make({ capacity: 100, timeToLive: '2 minutes', lookup: fetchSearchPage }),
 ).pipe(Layer.provide(HttpClientLayer));
@@ -129,7 +128,7 @@ export const collectFreeGames = (
     const { whitelist, blacklist } = getUserPreferences(configData, user, bannedAndOwned);
 
     const pageCache = yield* FreeGamesPageCacheTag;
-    const html = yield* pageCache.get(sessionData.lastPage).pipe(catchAndLogUnlessTimeout(`${user.username} FreeGame collection failed`, ''));
+    const html = yield* Cache.get(pageCache, sessionData.lastPage).pipe(catchAndLogUnlessTimeout(`${user.username} FreeGame collection failed`, ''));
 
     const isEmptyHtml = html.length === 0;
 

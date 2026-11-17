@@ -5,7 +5,7 @@ import type { ConfigContext, GameContext, UserContext } from './schemas.js';
 const RATE_LIMIT_MIN_MS = 1_800_000;
 const EXCLUDED_GAME_NAME_PATTERN = /\b(?:Beta|Demo|P(?:laytest|TS)|Public (?:Beta|Test)|Test|Unstable)\b/i;
 
-export const nowMillis: Effect.Effect<number> = Effect.clock.pipe(Effect.flatMap((clock) => clock.currentTimeMillis));
+export const nowMillis: Effect.Effect<number> = Effect.clockWith((clock) => clock.currentTimeMillis);
 
 export interface GameFilter {
   readonly whitelist: HashSet.HashSet<number>;

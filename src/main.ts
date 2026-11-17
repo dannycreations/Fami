@@ -1,7 +1,7 @@
 import 'dotenv/config';
 
 import { join } from 'node:path';
-import { Effect, Layer } from 'effect';
+import { Effect, Layer, Semaphore } from 'effect';
 
 import { ConfigContext, ConfigStoreTag, INITIAL_CONFIG, RegistrationSemaphore } from './core/schemas.js';
 import { HttpClientLayer } from './structures/HttpClient.js';
@@ -21,7 +21,7 @@ const program = Effect.gen(function* () {
 
   yield* configStore.setDelay(config.refreshGames);
 
-  const registrationSemaphore = yield* Effect.makeSemaphore(1);
+  const registrationSemaphore = yield* Semaphore.make(1);
 
   yield* Effect.all([cycleUntilMidnight, ...config.users.map((user) => runUserWorkflow(user))], {
     concurrency: 'unbounded',

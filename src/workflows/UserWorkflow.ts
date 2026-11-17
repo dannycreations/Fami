@@ -20,7 +20,7 @@ import type { UserWorkflowState } from './UserEvents.js';
 const whenLoggedOn =
   (state: UserWorkflowState) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-    Deferred.await(state.loggedOn).pipe(Effect.zipRight(effect));
+    Deferred.await(state.loggedOn).pipe(Effect.andThen(effect));
 
 const cycleCollector = (user: UserContext, state: UserWorkflowState) => {
   const checkLoggedOn = whenLoggedOn(state);
@@ -144,11 +144,10 @@ const createUserSession = (user: UserContext) =>
           yield* steamClient.updatePersonaAndGames(hasIds ? SteamUser.EPersonaState.Online : SteamUser.EPersonaState.Invisible, appIds);
           yield* Ref.update(stateRef, (s) => ({ ...s, isPlaying: hasIds }));
         }),
-      reset: () =>
-        Effect.gen(function* () {
-          yield* Ref.update(stateRef, (s) => ({ ...s, isEnabled: false }));
-          yield* state.setGamesPlayed([]);
-        }),
+      reset: Effect.gen(function* () {
+        yield* Ref.update(stateRef, (s) => ({ ...s, isEnabled: false }));
+        yield* state.setGamesPlayed([]);
+      }),
     };
 
     // We use a manual pull loop instead of Stream.runForEach to bypass internal stream supervision.
@@ -173,7 +172,7 @@ const createUserSession = (user: UserContext) =>
 
       if (isNotPlayingWhileEnabled) {
         yield* Effect.logInfo(chalk`${user.username} not playing games after 1 minute of login`);
-        return yield* new Cause.TimeoutException();
+        return yield* new Cause.TimeoutError();
       }
     });
 
@@ -205,20 +204,19 @@ export const runUserWorkflow = (user: UserContext) =>
           FreeGamesPageCacheLayer,
         ),
       ),
-      Effect.retry(
-        Schedule.spaced('10 seconds').pipe(
-          Schedule.tapInput((error) =>
-            Effect.gen(function* () {
-              const isAuthError = error instanceof AuthError;
-              if (isAuthError) {
-                yield* Effect.logError(chalk`{bold.red ${user.username} authentication failed: ${error.message}. Stopping workflow.}`);
-              } else {
-                yield* Effect.logInfo(chalk`{yellow Retrying workflow for ${user.username}...}`);
-              }
-            }),
-          ),
-          Schedule.whileInput((error) => !(error instanceof AuthError)),
-        ),
+      Effect.tapError((error) =>
+        Effect.gen(function* () {
+          const isAuthError = error instanceof AuthError;
+          if (isAuthError) {
+            yield* Effect.logError(chalk`{bold.red ${user.username} authentication failed: ${error.message}. Stopping workflow.}`);
+          } else {
+            yield* Effect.logInfo(chalk`{yellow Retrying workflow for ${user.username}...}`);
+          }
+        }),
       ),
+      Effect.retry({
+        schedule: Schedule.spaced('10 seconds'),
+        while: (error) => !(error instanceof AuthError),
+      }),
     );
   });
