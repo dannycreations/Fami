@@ -1,18 +1,17 @@
 import { createInterface } from 'node:readline';
 import { chalk } from '@vegapunk/utilities';
-import { Deferred, Effect, HashSet, Ref } from 'effect';
+import { Deferred, Effect } from 'effect';
 import SteamTotp from 'steam-totp';
 import SteamUser from 'steam-user';
 
-import { ConfigStoreTag, SessionStore, UserContext } from '../core/schemas.js';
+import { ConfigStoreTag, SessionStore } from '../core/schemas.js';
 import { getRateLimitSleep } from '../core/utils.js';
 import { waitForConnection } from '../structures/HttpClient.js';
 
+import type { User } from '../core/schemas.js';
 import type { SteamClient, SteamEvent } from '../services/SteamService.js';
 
-const DEFAULT_SLEEP_DURATION = '10 seconds';
-
-export const USER_OFFLINE_STATE: readonly number[] = [SteamUser.EPersonaState.Offline, SteamUser.EPersonaState.Invisible];
+const USER_OFFLINE_STATE: readonly number[] = [SteamUser.EPersonaState.Offline, SteamUser.EPersonaState.Invisible];
 
 export const isFamilyOnline = (family: Record<string, number>): boolean =>
   Object.values(family).some((status) => !USER_OFFLINE_STATE.includes(status));
@@ -25,18 +24,21 @@ export interface InternalState {
 
 export interface UserWorkflowState {
   readonly loggedOn: Deferred.Deferred<void, never>;
-  readonly state: Ref.Ref<InternalState>;
-  readonly setGamesPlayed: (appIds: number[]) => Effect.Effect<void>;
+  readonly get: Effect.Effect<InternalState>;
+  readonly setFamilyStatus: (steamId: string, status: number) => Effect.Effect<void>;
+  readonly setEnabled: (enabled: boolean) => Effect.Effect<void>;
+  readonly setPlaying: (playing: boolean) => Effect.Effect<void>;
+  readonly setGamesPlayed: (appIds: ReadonlyArray<number>) => Effect.Effect<void>;
   readonly reset: Effect.Effect<void>;
 }
 
-export const handleLoggedOn = (user: UserContext, steamClient: SteamClient, state: UserWorkflowState) =>
+export const handleLoggedOn = (user: User, steamClient: SteamClient, state: UserWorkflowState) =>
   Effect.gen(function* () {
     const configStore = yield* ConfigStoreTag;
     const sessionStore = yield* SessionStore;
+    const config = yield* configStore.get;
 
     const steamId = yield* steamClient.steamID;
-    const steamIdString = steamId!.toString();
 
     yield* Effect.logInfo(chalk`{bold.yellow ${user.username} logged on!}`);
     yield* steamClient.updatePersonaAndGames(SteamUser.EPersonaState.Invisible, []);
@@ -44,59 +46,53 @@ export const handleLoggedOn = (user: UserContext, steamClient: SteamClient, stat
     yield* configStore.update((cfg) => ({
       ...cfg,
       users: cfg.users.map((u) =>
-        u.username === user.username ? { ...u, id: steamIdString, password: u.refreshToken ? undefined : u.password } : u,
+        u.username === user.username ? { ...u, id: steamId!.toString(), password: u.refreshToken ? undefined : u.password } : u,
       ),
     }));
-
-    const config = yield* configStore.get;
     yield* sessionStore.setDelay(config.refreshGames);
 
-    const logOwnedGamesAndSucceed = Effect.gen(function* () {
-      const sessionData = yield* sessionStore.get;
-      yield* Effect.logInfo(`${user.username} owns ${sessionData.ownedGameList.length} games`);
+    const succeedLoggedOn = Effect.gen(function* () {
+      const session = yield* sessionStore.get;
+      yield* Effect.logInfo(`${user.username} owns ${session.ownedGameList.length} games`);
       yield* Deferred.succeed(state.loggedOn, undefined);
     });
 
-    const hasFamily = user.family && user.family.length > 0;
-
-    if (hasFamily) {
-      yield* Effect.promise(() => steamClient.user.getPersonas([...user.family!]));
-
-      yield* Effect.forkDetach(
-        Effect.gen(function* () {
-          while (true) {
-            const s = yield* Ref.get(state.state);
-            const hasUnknown = Object.values(s.family).some((status) => status === -1);
-            if (!hasUnknown) {
-              break;
-            }
-            yield* Effect.sleep('100 millis');
-          }
-
-          yield* Effect.sleep('2 seconds');
-
-          while (true) {
-            const s = yield* Ref.get(state.state);
-            if (!isFamilyOnline(s.family)) {
-              break;
-            }
-
-            yield* Effect.sleep('5 seconds');
-          }
-
-          yield* logOwnedGamesAndSucceed;
-        }),
-      );
-    } else {
-      yield* logOwnedGamesAndSucceed;
+    if (!user.family?.length) {
+      yield* succeedLoggedOn;
+      return;
     }
+
+    yield* steamClient.getPersonas(user.family);
+
+    yield* Effect.forkDetach(
+      Effect.gen(function* () {
+        while (true) {
+          const { family } = yield* state.get;
+          if (!Object.values(family).some((status) => status === -1)) {
+            break;
+          }
+          yield* Effect.sleep('100 millis');
+        }
+
+        yield* Effect.sleep('2 seconds');
+
+        while (true) {
+          if (!isFamilyOnline((yield* state.get).family)) {
+            break;
+          }
+          yield* Effect.sleep('5 seconds');
+        }
+
+        yield* succeedLoggedOn;
+      }),
+    );
   });
 
-export const handleSteamGuard = (user: UserContext, event: Extract<SteamEvent, { _tag: 'SteamGuard' }>) =>
+export const handleSteamGuard = (user: User, event: Extract<SteamEvent, { _tag: 'SteamGuard' }>) =>
   Effect.gen(function* () {
     if (event.lastCodeWrong) {
       yield* Effect.logInfo(`${user.username} Steam Guard wrong`);
-      yield* Effect.sleep(DEFAULT_SLEEP_DURATION);
+      yield* Effect.sleep('10 seconds');
     }
 
     yield* Effect.logInfo(`${user.username} needs Steam Guard`);
@@ -120,52 +116,35 @@ export const handleSteamGuard = (user: UserContext, event: Extract<SteamEvent, {
     });
   });
 
-const handleRateLimit = (user: UserContext) =>
-  Effect.gen(function* () {
-    const configStore = yield* ConfigStoreTag;
-    const cfg = yield* configStore.get;
-    const sleepMs = getRateLimitSleep(cfg.refreshGames);
-    yield* Effect.logWarning(`${user.username} Rate Limit Exceeded. Sleeping for ${sleepMs / 60000}m...`);
-    yield* Effect.sleep(`${sleepMs} millis`);
-  });
-
-const handleLoggedInElsewhere = (user: UserContext) =>
-  Effect.gen(function* () {
-    yield* Effect.logWarning(`${user.username} Logged in elsewhere. Sleeping for 10m...`);
-    yield* Effect.sleep('10 minutes');
-  });
-
-const handleInvalidCredentials = (user: UserContext) =>
-  Effect.gen(function* () {
-    const configStore = yield* ConfigStoreTag;
-    yield* Effect.logError(`${user.username} Invalid credentials/token. Clearing refresh token.`);
-    yield* configStore.update((cfg) => ({
-      ...cfg,
-      users: cfg.users.map((u) => (u.username === user.username ? { ...u, refreshToken: undefined } : u)),
-    }));
-  });
-
-export const handleError = (user: UserContext, error: Error & { eresult?: number }, state: UserWorkflowState) =>
+export const handleError = (user: User, error: Error & { eresult?: number }, state: UserWorkflowState) =>
   Effect.gen(function* () {
     yield* state.reset;
     yield* Effect.logError(chalk`{red ${user.username} disconnected}`, error);
 
-    const eresult = error.eresult;
-
-    switch (eresult) {
+    switch (error.eresult) {
       case SteamUser.EResult.RateLimitExceeded: {
-        yield* handleRateLimit(user);
+        const configStore = yield* ConfigStoreTag;
+        const config = yield* configStore.get;
+        const sleepMs = getRateLimitSleep(config.refreshGames);
+        yield* Effect.logWarning(`${user.username} Rate Limit Exceeded. Sleeping for ${sleepMs / 60000}m...`);
+        yield* Effect.sleep(`${sleepMs} millis`);
         break;
       }
       case SteamUser.EResult.LoggedInElsewhere:
       case SteamUser.EResult.LogonSessionReplaced:
       case SteamUser.EResult.AlreadyLoggedInElsewhere: {
-        yield* handleLoggedInElsewhere(user);
+        yield* Effect.logWarning(`${user.username} Logged in elsewhere. Sleeping for 10m...`);
+        yield* Effect.sleep('10 minutes');
         break;
       }
       case SteamUser.EResult.AccessDenied:
       case SteamUser.EResult.InvalidPassword: {
-        yield* handleInvalidCredentials(user);
+        const configStore = yield* ConfigStoreTag;
+        yield* Effect.logError(`${user.username} Invalid credentials/token. Clearing refresh token.`);
+        yield* configStore.update((cfg) => ({
+          ...cfg,
+          users: cfg.users.map((u) => (u.username === user.username ? { ...u, refreshToken: undefined } : u)),
+        }));
         break;
       }
       case SteamUser.EResult.NoConnection:
@@ -179,113 +158,96 @@ export const handleError = (user: UserContext, error: Error & { eresult?: number
     return yield* Effect.fail(error);
   });
 
-export const handleVacBans = (user: UserContext, event: Extract<SteamEvent, { _tag: 'VacBans' }>) =>
+export const handleVacBans = (user: User, event: Extract<SteamEvent, { _tag: 'VacBans' }>) =>
   Effect.gen(function* () {
     const configStore = yield* ConfigStoreTag;
     const sessionStore = yield* SessionStore;
 
-    const hasBans = event.numBans > 0;
-
-    if (!hasBans) {
-      yield* sessionStore.update((data) => ({ ...data, bannedGameIds: HashSet.empty() }));
-      return yield* Effect.logInfo(`${user.username} has no VAC bans`);
+    if (event.numBans === 0) {
+      yield* sessionStore.update((data) => ({ ...data, bannedGameIds: [] }));
+      yield* Effect.logInfo(`${user.username} has no VAC bans`);
+      return;
     }
 
     yield* Effect.logInfo(chalk`{bold.red ${user.username} has ${event.numBans} VAC_ban(s)}`);
-    yield* Effect.logInfo(`- ${event.appids.join(', ').trim()}`);
+    yield* Effect.logInfo(`- ${event.appids.join(', ')}`);
 
     const config = yield* configStore.get;
-    const shouldSkipBanned = config.skipBannedGames;
 
-    if (shouldSkipBanned) {
+    if (config.skipBannedGames) {
       yield* sessionStore.update((data) => ({
         ...data,
-        bannedGameIds: HashSet.fromIterable(event.appids),
+        bannedGameIds: [...event.appids],
         lastOwnGamesScan: 0,
       }));
     }
   });
 
-export const handleUserUpdate = (
-  user: UserContext,
-  event: Extract<SteamEvent, { _tag: 'User' }>,
-  steamClient: SteamClient,
-  state: UserWorkflowState,
-) =>
+export const handleUserUpdate = (user: User, event: Extract<SteamEvent, { _tag: 'User' }>, steamClient: SteamClient, state: UserWorkflowState) =>
   Effect.gen(function* () {
-    const { family, isEnabled, isPlaying } = yield* Ref.get(state.state);
     const userId = event.steamId.toString();
-    const personaState = event.user.persona_state;
-
-    const isUserInFamily = userId in family;
-    if (!isUserInFamily) {
-      return;
-    }
-
-    const isPersonaStateUnknown = family[userId] !== -1 && personaState === null;
-    if (isPersonaStateUnknown) {
-      return;
-    }
-
     const steamId = yield* steamClient.steamID;
-    const selfId = steamId?.toString();
-    if (selfId === userId) {
+
+    if (steamId?.toString() === userId) {
       return;
     }
 
-    const userPersona = personaState ?? SteamUser.EPersonaState.Offline;
-    const isUserOffline = USER_OFFLINE_STATE.includes(userPersona);
+    const { family, isEnabled, isPlaying } = yield* state.get;
 
-    const nextFamilyState = { ...family, [userId]: userPersona };
-    yield* Ref.update(state.state, (s) => ({ ...s, family: nextFamilyState }));
-
-    if (isUserOffline) {
+    if (!(userId in family)) {
       return;
     }
 
-    const shouldSkipUpdate = !isEnabled && !isPlaying;
-    if (shouldSkipUpdate) {
+    if (family[userId] !== -1 && event.user.persona_state === null) {
+      return;
+    }
+
+    const persona = event.user.persona_state ?? SteamUser.EPersonaState.Offline;
+    yield* state.setFamilyStatus(userId, persona);
+
+    if (USER_OFFLINE_STATE.includes(persona)) {
+      return;
+    }
+
+    if (!isEnabled && !isPlaying) {
       return;
     }
 
     if (isPlaying) {
       yield* state.setGamesPlayed([]);
-      const playerName = event.user.player_name || 'FamilyMember';
-      yield* Effect.logInfo(chalk`{yellow ${user.username} paused: ${playerName} is online}`);
+      yield* Effect.logInfo(chalk`{yellow ${user.username} paused: ${event.user.player_name || 'FamilyMember'} is online}`);
     }
   });
 
-export const handleSteamEvent = (event: SteamEvent, user: UserContext, steamClient: SteamClient, state: UserWorkflowState) =>
+export const handleSteamEvent = (event: SteamEvent, user: User, steamClient: SteamClient, state: UserWorkflowState) =>
   Effect.gen(function* () {
-    const configStore = yield* ConfigStoreTag;
-
     switch (event._tag) {
       case 'LoggedOn': {
-        return yield* handleLoggedOn(user, steamClient, state);
+        yield* handleLoggedOn(user, steamClient, state);
+        break;
       }
       case 'RefreshToken': {
-        return yield* configStore.update((cfg) => ({
+        const configStore = yield* ConfigStoreTag;
+        yield* configStore.update((cfg) => ({
           ...cfg,
-          users: cfg.users.map((u) => {
-            if (u.username !== user.username) {
-              return u;
-            }
-
-            return { ...u, refreshToken: event.token };
-          }),
+          users: cfg.users.map((u) => (u.username === user.username ? { ...u, refreshToken: event.token } : u)),
         }));
+        break;
       }
       case 'SteamGuard': {
-        return yield* handleSteamGuard(user, event);
+        yield* handleSteamGuard(user, event);
+        break;
       }
       case 'Error': {
         return yield* handleError(user, event.error, state);
       }
       case 'VacBans': {
-        return yield* handleVacBans(user, event);
+        yield* handleVacBans(user, event);
+        break;
       }
       case 'User': {
-        return yield* handleUserUpdate(user, event, steamClient, state);
+        yield* handleUserUpdate(user, event, steamClient, state);
+        break;
       }
     }
   });

@@ -1,20 +1,25 @@
 import { isObjectLike } from '@vegapunk/utilities/common';
-import { Cache, Context, Effect, HashSet, Layer } from 'effect';
+import { Cache, Clock, Context, Effect, Layer, Semaphore } from 'effect';
 import SteamUser from 'steam-user';
 
-import { catchAndLogUnlessTimeout, FreeGameError, retryOnTimeout } from '../core/errors.js';
-import { ConfigStoreTag, GameContext, getOwnedGameIds, RegistrationSemaphore, SessionStore, UserContext } from '../core/schemas.js';
-import { filterGames, getRateLimitSleep, getUserPreferences, nowMillis, parseAppIdsFromHtml } from '../core/utils.js';
+import { catchAndLogUnlessTimeout } from '../core/errors.js';
+import { ConfigStoreTag, SessionStore } from '../core/schemas.js';
+import { filterGames, getRateLimitSleep, getUserPreferences, parseAppIdsFromHtml } from '../core/utils.js';
 import { SteamClientTag } from '../services/SteamService.js';
-import { HttpClientLayer, HttpClientTag, request } from '../structures/HttpClient.js';
+import { HttpClientTag, request } from '../structures/HttpClient.js';
+
+import type { Game, User } from '../core/schemas.js';
+import type { HttpClientError } from '../structures/HttpClient.js';
 
 const MAX_FREE_GAMES_BATCH = 50;
 
-export class FreeGamesPageCacheTag extends Context.Service<FreeGamesPageCacheTag, Cache.Cache<number, string, FreeGameError>>()(
+export class RegistrationSemaphore extends Context.Service<RegistrationSemaphore, Semaphore.Semaphore>()('RegistrationSemaphore') {}
+
+export class FreeGamesPageCacheTag extends Context.Service<FreeGamesPageCacheTag, Cache.Cache<number, string, HttpClientError>>()(
   '@helpers/FreeGamesPageCache',
 ) {}
 
-const fetchSearchPage = (page: number): Effect.Effect<string, FreeGameError, HttpClientTag> =>
+const fetchSearchPage = (page: number): Effect.Effect<string, HttpClientError, HttpClientTag> =>
   request<string>({
     url: 'https://store.steampowered.com/search/results',
     searchParams: {
@@ -26,70 +31,56 @@ const fetchSearchPage = (page: number): Effect.Effect<string, FreeGameError, Htt
       page,
     },
     retry: -1,
-  }).pipe(
-    Effect.mapError((cause) => new FreeGameError({ message: 'Failed to fetch HTML', cause })),
-    retryOnTimeout,
-    Effect.map((res) => res.body),
-  );
+  }).pipe(Effect.map((res) => res.body));
 
 export const FreeGamesPageCacheLayer = Layer.effect(
   FreeGamesPageCacheTag,
   Cache.make({ capacity: 100, timeToLive: '2 minutes', lookup: fetchSearchPage }),
-).pipe(Layer.provide(HttpClientLayer));
+);
 
-export const registerFreeGames = (
-  user: UserContext,
-): Effect.Effect<void, never, SteamClientTag | ConfigStoreTag | SessionStore | RegistrationSemaphore> =>
+export const registerFreeGames = (user: User): Effect.Effect<void, never, SteamClientTag | ConfigStoreTag | SessionStore | RegistrationSemaphore> =>
   Effect.gen(function* () {
     const semaphore = yield* RegistrationSemaphore;
 
     yield* semaphore.withPermits(1)(
       Effect.gen(function* () {
         const sessionStore = yield* SessionStore;
-        const sessionData = yield* sessionStore.get;
+        const session = yield* sessionStore.get;
 
-        const hasGames = sessionData.freeGameList.length > 0;
-        if (!hasGames) {
+        if (session.freeGameList.length === 0) {
           return;
         }
 
-        const isSufficient = sessionData.freeGameList.length >= MAX_FREE_GAMES_BATCH || sessionData.forceRegister;
-        if (!isSufficient) {
+        if (session.freeGameList.length < MAX_FREE_GAMES_BATCH && !session.forceRegister) {
           return;
         }
 
         const steamClient = yield* SteamClientTag;
         const configStore = yield* ConfigStoreTag;
-        const configData = yield* configStore.get;
+        const config = yield* configStore.get;
 
-        const gamesToRegister = sessionData.freeGameList.slice(0, MAX_FREE_GAMES_BATCH);
-        const gameIdsToRegister = gamesToRegister.map((g) => g.appId);
+        const games = session.freeGameList.slice(0, MAX_FREE_GAMES_BATCH);
+        const ids = games.map((g) => g.appId);
 
-        yield* steamClient.requestFreeLicense(gameIdsToRegister).pipe(
+        yield* steamClient.requestFreeLicense(ids).pipe(
           Effect.tapError((error) =>
-            Effect.gen(function* () {
-              const isRateLimited = 'eresult' in error && error.eresult === SteamUser.EResult.RateLimitExceeded;
-
-              if (!isRateLimited) {
-                return;
-              }
-
-              const sleepMs = getRateLimitSleep(configData.refreshGames);
-              yield* Effect.logWarning(`${user.username} FreeGame rate limit exceeded. Waiting ${sleepMs / 60000}m...`);
-              yield* Effect.sleep(`${sleepMs} millis`);
-            }),
+            'eresult' in error && error.eresult === SteamUser.EResult.RateLimitExceeded
+              ? Effect.gen(function* () {
+                  const sleepMs = getRateLimitSleep(config.refreshGames);
+                  yield* Effect.logWarning(`${user.username} FreeGame rate limit exceeded. Waiting ${sleepMs / 60000}m...`);
+                  yield* Effect.sleep(`${sleepMs} millis`);
+                })
+              : Effect.void,
           ),
           catchAndLogUnlessTimeout(`${user.username} FreeGame registration failed`, undefined),
         );
 
-        yield* Effect.logInfo(
-          `${user.username} added ${gamesToRegister.length}/${sessionData.freeGameList.length}/${sessionData.lastPage} new games`,
-        );
+        yield* Effect.logInfo(`${user.username} added ${games.length}/${session.freeGameList.length}/${session.lastPage} new games`);
 
-        const gameIdsSet = new Set(gameIdsToRegister);
+        const registered = new Set(ids);
         yield* sessionStore.update((data) => ({
           ...data,
-          freeGameList: data.freeGameList.filter((g) => !gameIdsSet.has(g.appId)),
+          freeGameList: data.freeGameList.filter((g) => !registered.has(g.appId)),
           lastLoop: 0,
           forceRegister: false,
         }));
@@ -98,25 +89,22 @@ export const registerFreeGames = (
   });
 
 export const collectFreeGames = (
-  user: UserContext,
-): Effect.Effect<void, never, ConfigStoreTag | SessionStore | SteamClientTag | RegistrationSemaphore | FreeGamesPageCacheTag> =>
+  user: User,
+): Effect.Effect<void, never, ConfigStoreTag | SessionStore | SteamClientTag | RegistrationSemaphore | FreeGamesPageCacheTag | HttpClientTag> =>
   Effect.gen(function* () {
     const configStore = yield* ConfigStoreTag;
     const sessionStore = yield* SessionStore;
-    const configData = yield* configStore.get;
+    const config = yield* configStore.get;
 
-    const isFetchEnabled = configData.fetchFreeGames || user.fetchFreeGames;
-
-    if (!isFetchEnabled) {
+    if (!config.fetchFreeGames && !user.fetchFreeGames) {
       return;
     }
 
-    const sessionData = yield* sessionStore.get;
+    const session = yield* sessionStore.get;
 
-    const now = yield* nowMillis;
-    const isCooldown = now - sessionData.lastFreeGamesScan < 60_000;
+    const now = yield* Clock.currentTimeMillis;
 
-    if (isCooldown) {
+    if (now - session.lastFreeGamesScan < 60_000) {
       return;
     }
 
@@ -124,89 +112,71 @@ export const collectFreeGames = (
 
     const steamClient = yield* SteamClientTag;
 
-    const bannedAndOwned = HashSet.union(sessionData.bannedGameIds, getOwnedGameIds(sessionData));
-    const { whitelist, blacklist } = getUserPreferences(configData, user, bannedAndOwned);
+    const bannedAndOwned = new Set([...session.bannedGameIds, ...session.ownedGameList.map((g) => g.appId)]);
+    const { whitelist, blacklist } = getUserPreferences(config, user, bannedAndOwned);
 
     const pageCache = yield* FreeGamesPageCacheTag;
-    const html = yield* Cache.get(pageCache, sessionData.lastPage).pipe(catchAndLogUnlessTimeout(`${user.username} FreeGame collection failed`, ''));
+    const html = yield* Cache.get(pageCache, session.lastPage).pipe(catchAndLogUnlessTimeout(`${user.username} FreeGame collection failed`, ''));
 
-    const isEmptyHtml = html.length === 0;
-
-    if (isEmptyHtml) {
+    if (html.length === 0) {
       yield* sessionStore.update((data) => {
-        const shouldReset = data.lastLoop + 1 >= 5;
+        if (data.lastLoop + 1 >= 5) {
+          return { ...data, lastLoop: 0, lastPage: 1, forceRegister: true, freeGameIds: [] };
+        }
 
-        return {
-          ...data,
-          lastLoop: shouldReset ? 0 : data.lastLoop + 1,
-          lastPage: shouldReset ? 1 : data.lastPage,
-          forceRegister: shouldReset ? true : data.forceRegister,
-          freeGameIds: shouldReset ? HashSet.empty() : data.freeGameIds,
-        };
+        return { ...data, lastLoop: data.lastLoop + 1 };
       });
 
       return yield* registerFreeGames(user);
     }
 
-    const appIds = parseAppIdsFromHtml(html);
-    const appIdsToCheck = appIds.filter((id) => !HashSet.has(blacklist, id) && !HashSet.has(sessionData.freeGameIds, id));
-    const hasNoNewApps = appIdsToCheck.length === 0;
+    const knownIds = new Set(session.freeGameIds);
+    const appIds = parseAppIdsFromHtml(html).filter((id) => !blacklist.has(id) && !knownIds.has(id));
 
-    if (hasNoNewApps) {
+    if (appIds.length === 0) {
       yield* sessionStore.update((data) => ({ ...data, lastPage: data.lastPage + 1 }));
 
       return yield* registerFreeGames(user);
     }
 
-    const productInfo = yield* steamClient.getProductInfo(appIdsToCheck, []).pipe(Effect.orElseSucceed(() => ({ apps: null })));
+    const productInfo = yield* steamClient.getProductInfo(appIds, []).pipe(Effect.orElseSucceed(() => ({ apps: null })));
 
-    const apps = productInfo.apps;
-    const isInvalidApps = !isObjectLike(apps);
-
-    if (isInvalidApps) {
+    if (!isObjectLike(productInfo.apps)) {
       yield* sessionStore.update((data) => ({ ...data, lastPage: data.lastPage + 1 }));
 
       return yield* registerFreeGames(user);
     }
 
-    const gamesToFilter: GameContext[] = [];
-    for (const appId of appIdsToCheck) {
-      const app = apps[appId];
-      const common = app?.appinfo?.common as Record<string, unknown> | undefined;
+    const games: Game[] = [];
+
+    for (const appId of appIds) {
+      const common = productInfo.apps[appId]?.appinfo?.common as Record<string, unknown> | undefined;
 
       if (!common) {
         continue;
       }
 
-      const isReleased = common.releasestate === 'released';
-      if (!isReleased) {
+      if (common.releasestate !== 'released') {
         continue;
       }
 
-      const isGameType = String(common.type).toLowerCase() === 'game';
-      if (!isGameType) {
+      if (String(common.type).toLowerCase() !== 'game') {
         continue;
       }
 
-      const hasValidName = typeof common.name === 'string';
-      if (!hasValidName) {
+      if (typeof common.name !== 'string') {
         continue;
       }
 
-      const game: GameContext = {
-        name: String(common.name),
-        appId,
-      };
-
-      gamesToFilter.push(game);
+      games.push({ name: common.name, appId });
     }
 
-    const filteredGames = filterGames(gamesToFilter, { whitelist, blacklist: HashSet.empty() });
+    const filtered = filterGames(games, { whitelist, blacklist: new Set<number>() });
 
     yield* sessionStore.update((data) => ({
       ...data,
-      freeGameIds: filteredGames.length > 0 ? HashSet.fromIterable([...data.freeGameIds, ...filteredGames.map((g) => g.appId)]) : data.freeGameIds,
-      freeGameList: filteredGames.length > 0 ? [...data.freeGameList, ...filteredGames] : data.freeGameList,
+      freeGameIds: filtered.length > 0 ? [...data.freeGameIds, ...filtered.map((g) => g.appId)] : data.freeGameIds,
+      freeGameList: filtered.length > 0 ? [...data.freeGameList, ...filtered] : data.freeGameList,
       lastPage: data.lastPage + 1,
     }));
 

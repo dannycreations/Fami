@@ -2,10 +2,15 @@ import { Cause, Context, Duration, Effect, Layer, Queue, Scope, Stream } from 'e
 import SteamUser from 'steam-user';
 import SteamCommunity from 'steamcommunity';
 
-import { isSteamErrorTimeout, retryOnTimeout, SteamError } from '../core/errors.js';
+import { retryOnTimeout, SteamError } from '../core/errors.js';
+import { isTimeoutError } from '../structures/HttpClient.js';
 
 import type CSteamUser from 'steamcommunity/classes/CSteamUser.js';
-import type { UserStatus } from '../core/schemas.js';
+
+export interface UserStatus {
+  readonly persona_state: number | null;
+  readonly player_name: string | null;
+}
 
 export type SteamEvent =
   | {
@@ -37,11 +42,10 @@ export type SteamEvent =
     };
 
 export interface SteamClient {
-  readonly user: SteamUser;
-  readonly community: SteamCommunity;
   readonly events: Stream.Stream<SteamEvent, never>;
   readonly steamID: Effect.Effect<NonNullable<SteamUser['steamID']> | null>;
   readonly logOn: (details: Parameters<SteamUser['logOn']>[0]) => Effect.Effect<void, SteamError | Cause.TimeoutError>;
+  readonly getPersonas: (ids: ReadonlyArray<string>) => Effect.Effect<void>;
   readonly getCommunityUser: (id: NonNullable<SteamUser['steamID']>) => Effect.Effect<CSteamUser | null>;
   readonly getUserOwnedApps: (
     id: NonNullable<SteamUser['steamID']>,
@@ -61,27 +65,21 @@ const createEventStream = (user: SteamUser, community: SteamCommunity): Stream.S
       const emit = (event: SteamEvent) => Queue.offerUnsafe(queue, event);
 
       const onWebSession = (_sessionID: string, cookies: string[]) => community.setCookies(cookies);
+      const onUser = (steamId: NonNullable<SteamUser['steamID']>, user: Record<string, unknown>) =>
+        emit({
+          _tag: 'User',
+          steamId,
+          user: {
+            persona_state: (user.persona_state as number | undefined) ?? null,
+            player_name: (user.player_name as string | undefined) ?? null,
+          },
+        });
+
       const onLoggedOn = () => emit({ _tag: 'LoggedOn' });
       const onError = (error: Error & { readonly eresult?: number }) => emit({ _tag: 'Error', error });
       const onRefreshToken = (token: string) => emit({ _tag: 'RefreshToken', token });
       const onSteamGuard = (domain: string | null, callback: (code: string) => void, lastCodeWrong: boolean) =>
         emit({ _tag: 'SteamGuard', domain, callback, lastCodeWrong });
-      const onUser = (steamId: NonNullable<SteamUser['steamID']>, user: Record<string, unknown>) => {
-        const personaStateRaw = user?.persona_state as number | undefined;
-        const playerNameRaw = user?.player_name as string | undefined;
-
-        const persona_state = personaStateRaw ?? null;
-        const player_name = playerNameRaw ?? null;
-
-        emit({
-          _tag: 'User',
-          steamId,
-          user: {
-            persona_state,
-            player_name,
-          },
-        });
-      };
       const onVacBans = (numBans: number, appids: number[]) => emit({ _tag: 'VacBans', numBans, appids });
 
       user.on('webSession', onWebSession);
@@ -134,19 +132,12 @@ const createSteamClient = (dataDirectory: string): Effect.Effect<SteamClient, ne
         try: promise,
         catch: (error): SteamError | Cause.TimeoutError => {
           const err = error as Error & { readonly eresult?: number };
-          const isTimeout = isSteamErrorTimeout(err);
 
-          if (isTimeout) {
+          if (isTimeoutError(err)) {
             return new Cause.TimeoutError();
           }
 
-          const steamError = new SteamError({
-            message: err.message,
-            eresult: err.eresult,
-            cause: error,
-          });
-
-          return steamError;
+          return new SteamError({ message: err.message, eresult: err.eresult, cause: error });
         },
       });
 
@@ -154,23 +145,21 @@ const createSteamClient = (dataDirectory: string): Effect.Effect<SteamClient, ne
     };
 
     return {
-      user,
-      community,
       events: createEventStream(user, community),
       steamID: Effect.sync(() => user.steamID),
       logOn: (details) =>
         Effect.callback<void, SteamError>((resume) => {
-          const cleanup = () => {
+          function cleanup() {
             user.removeListener('loggedOn', onLoggedOn);
             user.removeListener('error', onError);
-          };
+          }
 
-          const onLoggedOn = () => {
+          function onLoggedOn() {
             cleanup();
             resume(Effect.void);
-          };
+          }
 
-          const onError = (error: Error & { readonly eresult?: number }) => {
+          function onError(error: Error & { readonly eresult?: number }) {
             cleanup();
             resume(
               Effect.fail(
@@ -181,7 +170,7 @@ const createSteamClient = (dataDirectory: string): Effect.Effect<SteamClient, ne
                 }),
               ),
             );
-          };
+          }
 
           user.once('loggedOn', onLoggedOn);
           user.once('error', onError);
@@ -189,6 +178,7 @@ const createSteamClient = (dataDirectory: string): Effect.Effect<SteamClient, ne
 
           return Effect.sync(cleanup);
         }).pipe(Effect.timeout('1 minute')),
+      getPersonas: (ids) => Effect.promise(() => user.getPersonas([...ids])),
       getCommunityUser: (id) =>
         Effect.callback<CSteamUser | null>((resume) => {
           community.getSteamUser(id, (error, user) => {

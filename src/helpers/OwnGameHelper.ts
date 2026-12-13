@@ -1,71 +1,55 @@
 import { unionBy } from '@vegapunk/utilities/common';
-import { Effect, HashSet } from 'effect';
+import { Clock, Effect } from 'effect';
 
 import { catchAndLogUnlessTimeout } from '../core/errors.js';
-import { ConfigStoreTag, getOwnedGameIds, SessionStore, UserContext } from '../core/schemas.js';
-import { filterGames, getUserPreferences, nowMillis } from '../core/utils.js';
+import { ConfigStoreTag, SessionStore } from '../core/schemas.js';
+import { filterGames, getUserPreferences } from '../core/utils.js';
 import { SteamClientTag } from '../services/SteamService.js';
 
-import type SteamUser from 'steam-user';
+import type { User } from '../core/schemas.js';
 
-export const collectOwnGames = (user: UserContext): Effect.Effect<void, never, SteamClientTag | ConfigStoreTag | SessionStore> =>
+export const collectOwnGames = (user: User): Effect.Effect<void, never, SteamClientTag | ConfigStoreTag | SessionStore> =>
   Effect.gen(function* () {
     const steamClient = yield* SteamClientTag;
     const configStore = yield* ConfigStoreTag;
     const sessionStore = yield* SessionStore;
 
     const steamId = yield* steamClient.steamID;
-    const hasSteamId = !!steamId;
 
-    if (!hasSteamId) {
+    if (!steamId) {
       return;
     }
 
-    const configData = yield* configStore.get;
-    const sessionData = yield* sessionStore.get;
+    const config = yield* configStore.get;
+    const session = yield* sessionStore.get;
 
-    const now = yield* nowMillis;
-    const isCooldown = now - sessionData.lastOwnGamesScan < configData.refreshGames;
+    const now = yield* Clock.currentTimeMillis;
 
-    if (isCooldown) {
+    if (now - session.lastOwnGamesScan < config.refreshGames) {
       return;
     }
 
-    const preferences = getUserPreferences(configData, user, sessionData.bannedGameIds);
+    const preferences = getUserPreferences(config, user, session.bannedGameIds);
 
-    const options = {
-      includeFreeSub: true,
-      includePlayedFreeGames: true,
-    } satisfies SteamUser.GetUserOwnedAppsOptions;
-
-    const apps = yield* steamClient.getUserOwnedApps(steamId, options).pipe(
-      Effect.map((r) => r.apps || []),
-      catchAndLogUnlessTimeout(`${user.username} OwnGame scanning failed`, []),
+    const apps = yield* steamClient.getUserOwnedApps(steamId, { includeFreeSub: true, includePlayedFreeGames: true }).pipe(
+      Effect.map((r) => r.apps ?? []),
+      catchAndLogUnlessTimeout(`${user.username} OwnGame scanning failed`, null),
     );
 
-    const ownedGames = apps.map((a) => ({
-      appId: a.appid,
-      name: a.name || 'unknown',
-    }));
-
-    const whitelistGames = Array.from(preferences.whitelist).map((appId) => ({
-      appId,
-      name: 'unknown',
-    }));
-
-    const combinedGames = unionBy(ownedGames, whitelistGames, (game: { readonly appId: number }) => game.appId);
-
-    const filteredGames = filterGames(combinedGames, preferences);
-
-    const ownedGameIds = getOwnedGameIds(sessionData);
-
-    const newGames = filteredGames.filter((g) => !HashSet.has(ownedGameIds, g.appId));
-
-    const hasNewGames = newGames.length > 0;
-
-    if (!hasNewGames) {
+    if (!apps) {
       return;
     }
+
+    const ownedGames = apps.map((a) => ({ appId: a.appid, name: a.name || 'unknown' }));
+    const whitelistGames = Array.from(preferences.whitelist).map((appId) => ({ appId, name: 'unknown' }));
+
+    const filtered = filterGames(
+      unionBy(ownedGames, whitelistGames, (game) => game.appId),
+      preferences,
+    );
+
+    const ownedIds = new Set(session.ownedGameList.map((game) => game.appId));
+    const newGames = filtered.filter((g) => !ownedIds.has(g.appId));
 
     yield* sessionStore.update((data) => ({
       ...data,

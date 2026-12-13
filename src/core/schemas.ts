@@ -1,53 +1,42 @@
-import { Context, HashSet, Schema, SchemaGetter, Semaphore } from 'effect';
+import { Context, Schema } from 'effect';
 
 import type { StoreClient } from '../structures/StoreClient.js';
 
-const GameIdSet = Schema.Array(Schema.Finite).pipe(
-  Schema.decodeTo(Schema.HashSet(Schema.Finite), {
-    decode: SchemaGetter.transform((values: ReadonlyArray<number>) => HashSet.fromIterable(values)),
-    encode: SchemaGetter.transform((set: HashSet.HashSet<number>) => Array.from(set)),
-  }),
-);
-
-export class RegistrationSemaphore extends Context.Service<RegistrationSemaphore, Semaphore.Semaphore>()('RegistrationSemaphore') {}
-
-export const GameContext = Schema.Struct({
-  name: Schema.String,
-  appId: Schema.Finite,
-});
-
-export type GameContext = Schema.Schema.Type<typeof GameContext>;
-
-export const PreferenceSchema = Schema.Struct({
+const Preferences = Schema.Struct({
   fetchFreeGames: Schema.optional(Schema.Boolean),
   whitelistGameIds: Schema.optional(Schema.Array(Schema.Finite)),
   blacklistGameIds: Schema.optional(Schema.Array(Schema.Finite)),
   family: Schema.optional(Schema.Array(Schema.String)),
 });
 
-export type PreferenceSchema = Schema.Schema.Type<typeof PreferenceSchema>;
+export const GameSchema = Schema.Struct({
+  name: Schema.String,
+  appId: Schema.Finite,
+});
 
-export const UserContext = Schema.Struct({
+export type Game = Schema.Schema.Type<typeof GameSchema>;
+
+export const UserSchema = Schema.Struct({
   id: Schema.optional(Schema.String),
   username: Schema.String,
   password: Schema.optional(Schema.String),
   secret: Schema.optional(Schema.String),
   refreshToken: Schema.optional(Schema.String),
-  ...PreferenceSchema.fields,
+  ...Preferences.fields,
 });
 
-export type UserContext = Schema.Schema.Type<typeof UserContext>;
+export type User = Schema.Schema.Type<typeof UserSchema>;
 
-export const ConfigContext = Schema.Struct({
+export const ConfigSchema = Schema.Struct({
   refreshGames: Schema.Finite,
   skipBannedGames: Schema.Boolean,
-  ...PreferenceSchema.fields,
-  users: Schema.Array(UserContext),
+  ...Preferences.fields,
+  users: Schema.Array(UserSchema),
 });
 
-export type ConfigContext = Schema.Schema.Type<typeof ConfigContext>;
+export type Config = Schema.Schema.Type<typeof ConfigSchema>;
 
-export const INITIAL_CONFIG: ConfigContext = {
+export const INITIAL_CONFIG: Config = {
   refreshGames: 3_600_000,
   fetchFreeGames: false,
   skipBannedGames: true,
@@ -57,42 +46,32 @@ export const INITIAL_CONFIG: ConfigContext = {
   users: [],
 };
 
-export class ConfigStoreTag extends Context.Service<ConfigStoreTag, StoreClient<ConfigContext>>()('@schemas/ConfigStore') {}
+export class ConfigStoreTag extends Context.Service<ConfigStoreTag, StoreClient<Config>>()('@schemas/ConfigStore') {}
 
-export const SessionContext = Schema.Struct({
+export const SessionSchema = Schema.Struct({
   lastLoop: Schema.Finite,
   lastPage: Schema.Finite,
   lastOwnGamesScan: Schema.Finite,
   lastFreeGamesScan: Schema.Finite,
-  freeGameIds: GameIdSet,
-  freeGameList: Schema.Array(GameContext),
+  freeGameIds: Schema.Array(Schema.Finite),
+  freeGameList: Schema.Array(GameSchema),
   forceRegister: Schema.Boolean,
-  ownedGameList: Schema.Array(GameContext),
-  bannedGameIds: GameIdSet,
+  ownedGameList: Schema.Array(GameSchema),
+  bannedGameIds: Schema.Array(Schema.Finite),
 });
 
-export type SessionContext = Schema.Schema.Type<typeof SessionContext>;
+export type Session = Schema.Schema.Type<typeof SessionSchema>;
 
-export const INITIAL_SESSION: SessionContext = {
+export const INITIAL_SESSION: Session = {
   lastLoop: 0,
   lastPage: 1,
   lastOwnGamesScan: 0,
   lastFreeGamesScan: 0,
-  freeGameIds: HashSet.empty(),
+  freeGameIds: [],
   freeGameList: [],
   forceRegister: false,
   ownedGameList: [],
-  bannedGameIds: HashSet.empty(),
+  bannedGameIds: [],
 };
 
-export const getOwnedGameIds = (session: SessionContext): HashSet.HashSet<number> =>
-  HashSet.fromIterable(session.ownedGameList.map((game) => game.appId));
-
-export class SessionStore extends Context.Service<SessionStore, StoreClient<SessionContext>>()('@schemas/SessionStore') {}
-
-export const UserStatus = Schema.Struct({
-  persona_state: Schema.NullOr(Schema.Finite),
-  player_name: Schema.NullOr(Schema.String),
-});
-
-export type UserStatus = Schema.Schema.Type<typeof UserStatus>;
+export class SessionStore extends Context.Service<SessionStore, StoreClient<Session>>()('@schemas/SessionStore') {}

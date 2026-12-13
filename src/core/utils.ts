@@ -1,33 +1,25 @@
-import { Effect, HashSet } from 'effect';
-
-import type { ConfigContext, GameContext, UserContext } from './schemas.js';
+import type { Config, Game, User } from './schemas.js';
 
 const RATE_LIMIT_MIN_MS = 1_800_000;
 const EXCLUDED_GAME_NAME_PATTERN = /\b(?:Beta|Demo|P(?:laytest|TS)|Public (?:Beta|Test)|Test|Unstable)\b/i;
 
-export const nowMillis: Effect.Effect<number> = Effect.clockWith((clock) => clock.currentTimeMillis);
-
 export interface GameFilter {
-  readonly whitelist: HashSet.HashSet<number>;
-  readonly blacklist: HashSet.HashSet<number>;
+  readonly whitelist: ReadonlySet<number>;
+  readonly blacklist: ReadonlySet<number>;
 }
 
-export const getUserPreferences = (config: ConfigContext, user: UserContext, bannedIds: HashSet.HashSet<number> = HashSet.empty()): GameFilter => {
-  const whitelist = HashSet.fromIterable([...(config.whitelistGameIds ?? []), ...(user.whitelistGameIds ?? [])]);
-  const blacklist = HashSet.fromIterable([...(config.blacklistGameIds ?? []), ...(user.blacklistGameIds ?? []), ...bannedIds]);
+export const getUserPreferences = (config: Config, user: User, bannedIds: Iterable<number> = []): GameFilter => ({
+  whitelist: new Set([...(config.whitelistGameIds ?? []), ...(user.whitelistGameIds ?? [])]),
+  blacklist: new Set([...(config.blacklistGameIds ?? []), ...(user.blacklistGameIds ?? []), ...bannedIds]),
+});
 
-  return { whitelist, blacklist };
-};
-
-export const filterGames = (games: ReadonlyArray<GameContext>, filter: GameFilter): ReadonlyArray<GameContext> =>
+export const filterGames = (games: ReadonlyArray<Game>, filter: GameFilter): ReadonlyArray<Game> =>
   games.filter((game) => {
-    const isWhitelisted = HashSet.has(filter.whitelist, game.appId);
-    if (isWhitelisted) {
+    if (filter.whitelist.has(game.appId)) {
       return true;
     }
 
-    const isBlacklisted = HashSet.has(filter.blacklist, game.appId);
-    if (isBlacklisted) {
+    if (filter.blacklist.has(game.appId)) {
       return false;
     }
 

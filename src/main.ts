@@ -3,7 +3,8 @@ import 'dotenv/config';
 import { join } from 'node:path';
 import { Effect, Layer, Semaphore } from 'effect';
 
-import { ConfigContext, ConfigStoreTag, INITIAL_CONFIG, RegistrationSemaphore } from './core/schemas.js';
+import { ConfigSchema, ConfigStoreTag, INITIAL_CONFIG } from './core/schemas.js';
+import { RegistrationSemaphore } from './helpers/FreeGameHelper.js';
 import { HttpClientLayer } from './structures/HttpClient.js';
 import { LoggerClientLayer } from './structures/LoggerClient.js';
 import { cycleUntilMidnight, runMainCycle } from './structures/RuntimeClient.js';
@@ -31,6 +32,9 @@ const program = Effect.gen(function* () {
 const logger = LoggerClientLayer();
 const configPath = join(process.cwd(), 'sessions', 'settings.json');
 
-const BaseLayer = Layer.mergeAll(HttpClientLayer, StoreClientLayer(ConfigStoreTag, configPath, ConfigContext, INITIAL_CONFIG, 60_000), logger);
-
-runMainCycle(program.pipe(Effect.provide(BaseLayer)), { logger });
+runMainCycle(
+  program.pipe(
+    Effect.provide(Layer.mergeAll(HttpClientLayer, StoreClientLayer(ConfigStoreTag, configPath, ConfigSchema, INITIAL_CONFIG, 60_000), logger)),
+  ),
+  { logger },
+);

@@ -1,11 +1,9 @@
 import { join } from 'node:path';
 import { chalk } from '@vegapunk/utilities';
-import { Cause, Deferred, Effect, Layer, Ref, Schedule, Stream } from 'effect';
+import { Cause, Clock, Data, Deferred, Effect, Layer, Ref, Schedule, Stream } from 'effect';
 import SteamUser from 'steam-user';
 
-import { AuthError } from '../core/errors.js';
-import { ConfigStoreTag, INITIAL_SESSION, SessionContext, SessionStore, UserContext } from '../core/schemas.js';
-import { nowMillis } from '../core/utils.js';
+import { ConfigStoreTag, INITIAL_SESSION, SessionSchema, SessionStore } from '../core/schemas.js';
 import { collectFreeGames, FreeGamesPageCacheLayer } from '../helpers/FreeGameHelper.js';
 import { startIdleGames } from '../helpers/IdleGameHelper.js';
 import { collectOwnGames } from '../helpers/OwnGameHelper.js';
@@ -14,100 +12,84 @@ import { waitForConnection } from '../structures/HttpClient.js';
 import { StoreClientLayer } from '../structures/StoreClient.js';
 import { handleSteamEvent, isFamilyOnline } from './UserEvents.js';
 
+import type { User } from '../core/schemas.js';
 import type { SteamClient } from '../services/SteamService.js';
-import type { UserWorkflowState } from './UserEvents.js';
+import type { InternalState, UserWorkflowState } from './UserEvents.js';
+
+class AuthError extends Data.TaggedError('AuthError')<{ readonly message: string }> {}
+
+const FAMILY_OFFLINE_GRACE_MS = 60_000;
+const COMMUNITY_CHECK_COOLDOWN_MS = 120_000;
 
 const whenLoggedOn =
   (state: UserWorkflowState) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Deferred.await(state.loggedOn).pipe(Effect.andThen(effect));
 
-const cycleCollector = (user: UserContext, state: UserWorkflowState) => {
-  const checkLoggedOn = whenLoggedOn(state);
-
-  return checkLoggedOn(
+const cycleCollector = (user: User, state: UserWorkflowState) =>
+  whenLoggedOn(state)(
     Effect.gen(function* () {
       yield* collectOwnGames(user);
       yield* collectFreeGames(user);
       yield* Effect.sleep('1 minute');
     }),
   ).pipe(Effect.repeat(Schedule.forever));
-};
 
-const FAMILY_OFFLINE_GRACE_MS = 60_000;
-const COMMUNITY_CHECK_COOLDOWN_MS = 120_000;
-
-const cycleIdler = (user: UserContext, steamClient: SteamClient, state: UserWorkflowState) =>
+const cycleIdler = (user: User, steamClient: SteamClient, state: UserWorkflowState) =>
   Effect.gen(function* () {
-    const checkLoggedOn = whenLoggedOn(state);
     const nextIdleTimeRef = yield* Ref.make(0);
     const lastCommunityCheckRef = yield* Ref.make(0);
 
-    return yield* checkLoggedOn(
+    return yield* whenLoggedOn(state)(
       Effect.gen(function* () {
-        const { isPlaying, family, isEnabled } = yield* Ref.get(state.state);
-        const now = yield* nowMillis;
+        const s = yield* state.get;
+        const now = yield* Clock.currentTimeMillis;
 
-        if (isFamilyOnline(family)) {
+        if (isFamilyOnline(s.family)) {
           yield* Ref.set(nextIdleTimeRef, now + FAMILY_OFFLINE_GRACE_MS);
-          if (isPlaying) {
+          if (s.isPlaying) {
             yield* state.setGamesPlayed([]);
           }
           return;
         }
 
-        if (!isEnabled && !isPlaying) {
-          const lastCommunityCheck = yield* Ref.get(lastCommunityCheckRef);
+        let isEnabled = s.isEnabled;
 
-          if (now - lastCommunityCheck >= COMMUNITY_CHECK_COOLDOWN_MS) {
-            yield* Ref.set(lastCommunityCheckRef, now);
+        if (!isEnabled && !s.isPlaying && now - (yield* Ref.get(lastCommunityCheckRef)) >= COMMUNITY_CHECK_COOLDOWN_MS) {
+          yield* Ref.set(lastCommunityCheckRef, now);
 
-            const steamId = yield* steamClient.steamID;
-            const communityUser = steamId ? yield* steamClient.getCommunityUser(steamId) : null;
-            const hasValidOnlineState = communityUser && typeof communityUser.onlineState === 'string';
+          const steamId = yield* steamClient.steamID;
+          const communityUser = steamId ? yield* steamClient.getCommunityUser(steamId) : null;
 
-            if (hasValidOnlineState) {
-              yield* Ref.update(state.state, (s) => ({
-                ...s,
-                isEnabled: communityUser.onlineState === 'offline',
-              }));
-            }
+          if (communityUser && typeof communityUser.onlineState === 'string') {
+            isEnabled = communityUser.onlineState === 'offline';
+            yield* state.setEnabled(isEnabled);
           }
         }
 
-        const currentState = yield* Ref.get(state.state);
-
-        if (!currentState.isEnabled) {
+        if (!isEnabled) {
           yield* Ref.set(nextIdleTimeRef, 0);
-
-          if (isPlaying) {
+          if (s.isPlaying) {
             yield* state.setGamesPlayed([]);
           }
-
           return;
         }
 
-        const nextIdleTime = yield* Ref.get(nextIdleTimeRef);
-        const isTimeReached = now > nextIdleTime;
-
-        if (isTimeReached) {
+        if (now > (yield* Ref.get(nextIdleTimeRef))) {
           const nextTime = yield* startIdleGames(user.username);
           yield* Ref.set(nextIdleTimeRef, nextTime);
-          yield* Ref.update(state.state, (s) => ({ ...s, isPlaying: true }));
+          yield* state.setPlaying(true);
         }
       }),
     ).pipe(Effect.repeat(Schedule.spaced('30 seconds')));
   });
 
-const tryLogin = (user: UserContext, steamClient: SteamClient) =>
+const tryLogin = (user: User, steamClient: SteamClient) =>
   Effect.gen(function* () {
     const loginDetails = user.refreshToken
       ? ({ refreshToken: user.refreshToken } satisfies SteamUser.LogOnDetailsRefresh)
       : user.password
-        ? ({
-            accountName: user.username,
-            password: user.password,
-          } satisfies SteamUser.LogOnDetailsNamePass)
+        ? ({ accountName: user.username, password: user.password } satisfies SteamUser.LogOnDetailsNamePass)
         : null;
 
     if (!loginDetails) {
@@ -119,34 +101,36 @@ const tryLogin = (user: UserContext, steamClient: SteamClient) =>
     yield* steamClient.logOn(loginDetails);
   });
 
-const createUserSession = (user: UserContext) =>
+const createUserSession = (user: User) =>
   Effect.gen(function* () {
     const steamClient = yield* SteamClientTag;
 
-    const stateRef = yield* Ref.make({
+    const stateRef = yield* Ref.make<InternalState>({
       isEnabled: false,
       isPlaying: false,
       family: Object.fromEntries((user.family ?? []).map((r) => [r, -1])),
     });
 
+    const setGamesPlayed = (appIds: ReadonlyArray<number>) =>
+      Effect.gen(function* () {
+        if (appIds.length === 0 && !(yield* Ref.get(stateRef)).isPlaying) {
+          return;
+        }
+
+        yield* steamClient.updatePersonaAndGames(appIds.length > 0 ? SteamUser.EPersonaState.Online : SteamUser.EPersonaState.Invisible, appIds);
+        yield* Ref.update(stateRef, (s) => ({ ...s, isPlaying: appIds.length > 0 }));
+      });
+
     const state: UserWorkflowState = {
       loggedOn: yield* Deferred.make<void>(),
-      state: stateRef,
-      setGamesPlayed: (appIds: number[]) =>
-        Effect.gen(function* () {
-          const hasIds = appIds.length > 0;
-          const { isPlaying } = yield* Ref.get(stateRef);
-
-          if (!hasIds && !isPlaying) {
-            return;
-          }
-
-          yield* steamClient.updatePersonaAndGames(hasIds ? SteamUser.EPersonaState.Online : SteamUser.EPersonaState.Invisible, appIds);
-          yield* Ref.update(stateRef, (s) => ({ ...s, isPlaying: hasIds }));
-        }),
+      get: Ref.get(stateRef),
+      setFamilyStatus: (steamId, status) => Ref.update(stateRef, (s) => ({ ...s, family: { ...s.family, [steamId]: status } })),
+      setEnabled: (enabled) => Ref.update(stateRef, (s) => ({ ...s, isEnabled: enabled })),
+      setPlaying: (playing) => Ref.update(stateRef, (s) => ({ ...s, isPlaying: playing })),
+      setGamesPlayed,
       reset: Effect.gen(function* () {
         yield* Ref.update(stateRef, (s) => ({ ...s, isEnabled: false }));
-        yield* state.setGamesPlayed([]);
+        yield* setGamesPlayed([]);
       }),
     };
 
@@ -167,10 +151,9 @@ const createUserSession = (user: UserContext) =>
     const watchdog = Effect.gen(function* () {
       yield* Deferred.await(state.loggedOn);
       yield* Effect.sleep('1 minute');
-      const s = yield* Ref.get(state.state);
-      const isNotPlayingWhileEnabled = s.isEnabled && !s.isPlaying && !isFamilyOnline(s.family);
+      const s = yield* state.get;
 
-      if (isNotPlayingWhileEnabled) {
+      if (s.isEnabled && !s.isPlaying && !isFamilyOnline(s.family)) {
         yield* Effect.logInfo(chalk`${user.username} not playing games after 1 minute of login`);
         return yield* new Cause.TimeoutError();
       }
@@ -188,7 +171,7 @@ const createUserSession = (user: UserContext) =>
     );
   });
 
-export const runUserWorkflow = (user: UserContext) =>
+export const runUserWorkflow = (user: User) =>
   Effect.gen(function* () {
     const sessionDir = join(process.cwd(), 'sessions', user.username);
     const sessionPath = join(sessionDir, 'session.json');
@@ -200,14 +183,13 @@ export const runUserWorkflow = (user: UserContext) =>
       Effect.provide(
         Layer.mergeAll(
           SteamClientLayer(sessionDir),
-          StoreClientLayer(SessionStore, sessionPath, SessionContext, INITIAL_SESSION, 600_000),
+          StoreClientLayer(SessionStore, sessionPath, SessionSchema, INITIAL_SESSION, 600_000),
           FreeGamesPageCacheLayer,
         ),
       ),
       Effect.tapError((error) =>
         Effect.gen(function* () {
-          const isAuthError = error instanceof AuthError;
-          if (isAuthError) {
+          if (error instanceof AuthError) {
             yield* Effect.logError(chalk`{bold.red ${user.username} authentication failed: ${error.message}. Stopping workflow.}`);
           } else {
             yield* Effect.logInfo(chalk`{yellow Retrying workflow for ${user.username}...}`);
