@@ -4,7 +4,7 @@ import SteamUser from 'steam-user';
 
 import { catchAndLogUnlessTimeout, SteamError } from '../core/errors.js';
 import { ConfigStoreTag, SessionStoreTag } from '../core/schemas.js';
-import { getRateLimitSleep, getUserPreferences, isExcludedGameName, parseAppIdsFromHtml } from '../core/utils.js';
+import { getRateLimitSleep, getUserPreferences, isExcludedGameName } from '../core/utils.js';
 import { SteamClientTag } from '../services/SteamService.js';
 import { request } from '../structures/HttpClient.js';
 
@@ -16,6 +16,7 @@ import type { StoreClient } from '../structures/StoreClient.js';
 const MAX_FREE_GAMES_BATCH = 50;
 const FREE_GAMES_SCAN_INTERVAL_MS = 60_000;
 const MAX_EMPTY_PAGE_RETRIES = 5;
+const APP_ID_ATTRIBUTE_PATTERN = /data-ds-appid="([\d,]+)"/g;
 
 export class RegistrationSemaphoreTag extends Context.Service<RegistrationSemaphoreTag, Semaphore.Semaphore>()('@helpers/RegistrationSemaphore') {}
 
@@ -132,7 +133,19 @@ export const collectFreeGames = (
     }
 
     const knownIds = new Set(session.freeGameIds);
-    const appIds = parseAppIdsFromHtml(html).filter((id) => !blacklist.has(id) && !knownIds.has(id));
+    const appIds: number[] = [];
+
+    for (const [, rawIds] of html.matchAll(APP_ID_ATTRIBUTE_PATTERN)) {
+      for (const part of rawIds.split(',')) {
+        const appId = Number.parseInt(part, 10);
+
+        if (appId > 0 && !blacklist.has(appId) && !knownIds.has(appId)) {
+          knownIds.add(appId);
+          appIds.push(appId);
+        }
+      }
+    }
+
     const filtered: Game[] = [];
 
     if (appIds.length > 0) {

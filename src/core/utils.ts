@@ -26,20 +26,4 @@ export const getUserPreferences = (
 
 export const isExcludedGameName = (name: string): boolean => EXCLUDED_GAME_NAME_PATTERN.test(name);
 
-export const parseAppIdsFromHtml = (html: string): ReadonlyArray<number> => {
-  const ids = new Set<number>();
-
-  for (const [, rawIds] of html.matchAll(/data-ds-appid="([\d,]+)"/g)) {
-    for (const part of rawIds.split(',')) {
-      const appId = Number.parseInt(part, 10);
-
-      if (appId > 0) {
-        ids.add(appId);
-      }
-    }
-  }
-
-  return Array.from(ids);
-};
-
 export const getRateLimitSleep = (refreshGames: number): number => Math.max(refreshGames, RATE_LIMIT_MIN_MS);

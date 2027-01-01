@@ -44,9 +44,7 @@ const cycleIdler = (user: User, steamClient: SteamClient, state: UserWorkflowSta
 
       if (isFamilyOnline(s.family)) {
         nextIdleTime = now + FAMILY_OFFLINE_GRACE_MS;
-        if (s.isPlaying) {
-          yield* state.setGamesPlayed([]);
-        }
+        yield* state.stopPlaying;
         return;
       }
 
@@ -66,9 +64,7 @@ const cycleIdler = (user: User, steamClient: SteamClient, state: UserWorkflowSta
 
       if (!isEnabled) {
         nextIdleTime = 0;
-        if (s.isPlaying) {
-          yield* state.setGamesPlayed([]);
-        }
+        yield* state.stopPlaying;
         return;
       }
 
@@ -106,15 +102,14 @@ const createUserSession = (user: User) =>
       family: Object.fromEntries((user.family ?? []).map((r) => [r, -1])),
     });
 
-    const setGamesPlayed = (appIds: ReadonlyArray<number>) =>
-      Effect.gen(function* () {
-        if (appIds.length === 0 && !(yield* Ref.get(stateRef)).isPlaying) {
-          return;
-        }
+    const stopPlaying = Effect.gen(function* () {
+      if (!(yield* Ref.get(stateRef)).isPlaying) {
+        return;
+      }
 
-        yield* steamClient.updatePersonaAndGames(appIds.length > 0 ? SteamUser.EPersonaState.Online : SteamUser.EPersonaState.Invisible, appIds);
-        yield* Ref.update(stateRef, (s) => ({ ...s, isPlaying: appIds.length > 0 }));
-      });
+      yield* steamClient.updatePersonaAndGames(SteamUser.EPersonaState.Invisible, []);
+      yield* Ref.update(stateRef, (s) => ({ ...s, isPlaying: false }));
+    });
 
     const state: UserWorkflowState = {
       loggedOn: yield* Deferred.make<void>(),
@@ -122,10 +117,10 @@ const createUserSession = (user: User) =>
       setFamilyStatus: (steamId, status) => Ref.update(stateRef, (s) => ({ ...s, family: { ...s.family, [steamId]: status } })),
       setEnabled: (enabled) => Ref.update(stateRef, (s) => ({ ...s, isEnabled: enabled })),
       setPlaying: (playing) => Ref.update(stateRef, (s) => ({ ...s, isPlaying: playing })),
-      setGamesPlayed,
+      stopPlaying,
       reset: Effect.gen(function* () {
         yield* Ref.update(stateRef, (s) => ({ ...s, isEnabled: false }));
-        yield* setGamesPlayed([]);
+        yield* stopPlaying;
       }),
     };
 
@@ -136,7 +131,7 @@ const createUserSession = (user: User) =>
         Stream.toPull,
         Effect.flatMap((pull) =>
           pull.pipe(
-            Effect.flatMap((chunk) => Effect.forEach(chunk, (event) => handleSteamEvent(event, user, steamClient, state))),
+            Effect.flatMap((chunk) => Effect.forEach(chunk, (event) => handleSteamEvent(event, user, steamClient, state), { discard: true })),
             Effect.repeat(Schedule.forever),
           ),
         ),
@@ -172,16 +167,20 @@ const createUserSession = (user: User) =>
 
 export const runUserWorkflow = (user: User) =>
   Effect.gen(function* () {
+    const configStore = yield* ConfigStoreTag;
     const sessionDir = join(process.cwd(), 'sessions', user.username);
     const sessionPath = join(sessionDir, 'session.json');
+    const sessionLayer = Layer.mergeAll(
+      SteamClientLayer(sessionDir),
+      StoreClientLayer(SessionStoreTag, sessionPath, SessionSchema, INITIAL_SESSION, 600_000),
+    );
 
-    const configStore = yield* ConfigStoreTag;
-    const currentUser = yield* configStore.get.pipe(Effect.map((cfg) => cfg.users.find((u) => u.username === user.username) ?? user));
+    yield* Effect.gen(function* () {
+      const config = yield* configStore.get;
+      const currentUser = config.users.find((u) => u.username === user.username) ?? user;
 
-    yield* createUserSession(currentUser).pipe(
-      Effect.provide(
-        Layer.mergeAll(SteamClientLayer(sessionDir), StoreClientLayer(SessionStoreTag, sessionPath, SessionSchema, INITIAL_SESSION, 600_000)),
-      ),
+      yield* createUserSession(currentUser).pipe(Effect.provide(sessionLayer));
+    }).pipe(
       Effect.tapError((error) =>
         error instanceof AuthError
           ? Effect.logError(chalk`{bold.red ${user.username} authentication failed: ${error.message}. Stopping workflow.}`)

@@ -28,7 +28,7 @@ export interface UserWorkflowState {
   readonly setFamilyStatus: (steamId: string, status: number) => Effect.Effect<void>;
   readonly setEnabled: (enabled: boolean) => Effect.Effect<void>;
   readonly setPlaying: (playing: boolean) => Effect.Effect<void>;
-  readonly setGamesPlayed: (appIds: ReadonlyArray<number>) => Effect.Effect<void>;
+  readonly stopPlaying: Effect.Effect<void>;
   readonly reset: Effect.Effect<void>;
 }
 
@@ -186,16 +186,16 @@ const handleVacBans = (user: User, event: Extract<SteamEvent, { _tag: 'VacBans' 
 
 const handleUserUpdate = (user: User, event: Extract<SteamEvent, { _tag: 'User' }>, steamClient: SteamClient, state: UserWorkflowState) =>
   Effect.gen(function* () {
+    const { family, isPlaying } = yield* state.get;
     const userId = event.steamId.toString();
-    const steamId = yield* steamClient.steamID;
 
-    if (steamId?.toString() === userId) {
+    if (!Object.hasOwn(family, userId)) {
       return;
     }
 
-    const { family, isPlaying } = yield* state.get;
+    const steamId = yield* steamClient.steamID;
 
-    if (!Object.hasOwn(family, userId)) {
+    if (steamId?.toString() === userId) {
       return;
     }
 
@@ -204,13 +204,15 @@ const handleUserUpdate = (user: User, event: Extract<SteamEvent, { _tag: 'User' 
     }
 
     const persona = event.user.persona_state ?? SteamUser.EPersonaState.Offline;
-    yield* state.setFamilyStatus(userId, persona);
+    if (family[userId] !== persona) {
+      yield* state.setFamilyStatus(userId, persona);
+    }
 
     if (USER_OFFLINE_STATES.has(persona) || !isPlaying) {
       return;
     }
 
-    yield* state.setGamesPlayed([]);
+    yield* state.stopPlaying;
     yield* Effect.logInfo(chalk`{yellow ${user.username} paused: ${event.user.player_name || 'FamilyMember'} is online}`);
   });
 

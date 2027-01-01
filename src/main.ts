@@ -7,7 +7,7 @@ import { ConfigSchema, ConfigStoreTag, INITIAL_CONFIG } from './core/schemas.js'
 import { FreeGamesPageCacheTag, makeFreeGamesPageCache, RegistrationSemaphoreTag } from './helpers/FreeGameHelper.js';
 import { HttpClientLayer } from './structures/HttpClient.js';
 import { LoggerClientLayer } from './structures/LoggerClient.js';
-import { cycleUntilMidnight, runMainCycle } from './structures/RuntimeClient.js';
+import { cycleUntilMidnight, runMainCycle, shutdownMainCycle } from './structures/RuntimeClient.js';
 import { StoreClientLayer } from './structures/StoreClient.js';
 import { runUserWorkflow } from './workflows/UserWorkflow.js';
 
@@ -17,7 +17,7 @@ const program = Effect.gen(function* () {
 
   if (config.users.length === 0) {
     yield* Effect.logWarning('No users found in settings.json. Please add users to the configuration.');
-    return;
+    return yield* shutdownMainCycle;
   }
 
   yield* configStore.setDelay(config.refreshGames);

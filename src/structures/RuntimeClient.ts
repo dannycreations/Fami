@@ -82,19 +82,29 @@ export const runMainCycle = <A, E, R>(program: Effect.Effect<A, E, R>, options: 
         process.exit(0);
       }
 
+      const sendAndExit = (type: 'restart' | 'shutdown') => {
+        if (!process.connected || !process.send) {
+          process.exit(0);
+        }
+
+        process.send({ type }, undefined, undefined, () => {
+          process.exit(0);
+        });
+      };
+
       for (const reason of exitValue.cause.reasons) {
         if (!Cause.isFailReason(reason)) {
           continue;
         }
 
         if (reason.error instanceof RuntimeRestartSignal) {
-          process.send?.({ type: 'restart' });
-          process.exit(0);
+          sendAndExit('restart');
+          return;
         }
 
         if (reason.error instanceof RuntimeShutdownSignal) {
-          process.send?.({ type: 'shutdown' });
-          process.exit(0);
+          sendAndExit('shutdown');
+          return;
         }
       }
 
