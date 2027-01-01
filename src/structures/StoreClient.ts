@@ -9,15 +9,8 @@ type StoredSchema<A, E, RD, RE> = Schema.Codec<A, E, RD, RE> & {
   readonly mapFields?: (mapping: (fields: Schema.Struct.Fields) => Schema.Struct.Fields) => Schema.Codec<A, E, RD, RE>;
 };
 
-const withOptionalFields = <A, E, RD, RE>(schema: StoredSchema<A, E, RD, RE>): Schema.Codec<A, E, RD, RE> => {
-  return typeof schema.mapFields === 'function' ? schema.mapFields(Struct.map(Schema.optional)) : schema;
-};
-
-const ensureDir = (path: string): Effect.Effect<void, StoreClientError> =>
-  Effect.tryPromise({
-    try: () => mkdir(dirname(path), { recursive: true }),
-    catch: (cause) => new StoreClientError({ message: `Failed to ensure directory: ${dirname(path)}`, cause }),
-  });
+const withOptionalFields = <A, E, RD, RE>(schema: StoredSchema<A, E, RD, RE>): Schema.Codec<A, E, RD, RE> =>
+  typeof schema.mapFields === 'function' ? schema.mapFields(Struct.map(Schema.optional)) : schema;
 
 export class StoreClientError extends Data.TaggedError('StoreClientError')<{
   readonly message: string;
@@ -31,28 +24,35 @@ export interface StoreClient<in out T> {
   readonly setDelay: (delayMs: number) => Effect.Effect<void>;
 }
 
-const loadStore = (filePath: string): Effect.Effect<unknown, StoreClientError> =>
+const loadStore = (filePath: string): Effect.Effect<unknown> =>
+  // @effect-diagnostics-next-line unknownInEffectCatch:off
   Effect.tryPromise({
     try: () => readFile(filePath, 'utf-8'),
-    catch: (error) => new StoreClientError({ message: `Failed to read store file: ${filePath}`, cause: error }),
+    catch: (cause) => cause,
   }).pipe(
     Effect.flatMap((content) =>
+      // @effect-diagnostics-next-line unknownInEffectCatch:off
       Effect.try({
         try: () => parseJsonc<unknown>(content),
-        catch: (cause) => new StoreClientError({ message: `Failed to parse store: ${filePath}`, cause }),
+        catch: (cause) => cause,
       }),
     ),
-    Effect.catchIf(
-      (cause) => cause instanceof StoreClientError && isErrorLike<{ readonly code: string }>(cause.cause) && cause.cause.code === 'ENOENT',
-      () => Effect.succeed({}),
-    ),
+    Effect.catch((cause) => {
+      if (isErrorLike<{ readonly code?: string }>(cause) && cause.code === 'ENOENT') {
+        return Effect.succeed({});
+      }
+
+      return Effect.logWarning(`Failed to load store file ${filePath}, using defaults`, cause).pipe(Effect.as({}));
+    }),
   );
 
-const saveStore = <A, E, RD, RE>(filePath: string, schema: Schema.Codec<A, E, RD, RE>, data: A): Effect.Effect<void, StoreClientError, RE> =>
+const saveStore = <A, E, EE, RE>(filePath: string, encode: (a: A) => Effect.Effect<E, EE, RE>, data: A): Effect.Effect<void, StoreClientError, RE> =>
   Effect.gen(function* () {
-    yield* ensureDir(filePath);
+    yield* Effect.tryPromise({
+      try: () => mkdir(dirname(filePath), { recursive: true }),
+      catch: (cause) => new StoreClientError({ message: `Failed to ensure directory: ${dirname(filePath)}`, cause }),
+    });
 
-    const encode = Schema.encodeEffect(schema);
     const encoded = yield* encode(data).pipe(
       Effect.mapError((cause) => new StoreClientError({ message: `Failed to encode store: ${filePath}`, cause })),
     );
@@ -79,75 +79,60 @@ export const makeStoreClient = <A extends object, E, RD, RE>(
   isReadOnly = false,
 ): Effect.Effect<StoreClient<A>, never, Scope.Scope | RD | RE> =>
   Effect.gen(function* () {
-    const dataRef = yield* Ref.make(initialData);
-    const delayRef = yield* Ref.make(initialDelay);
+    const delayRef = yield* Ref.make(Math.max(1000, initialDelay));
     const dirtyRef = yield* Ref.make(false);
 
     const decode = Schema.decodeUnknownEffect(withOptionalFields(schema));
-
-    const rawData = yield* loadStore(filePath).pipe(Effect.orElseSucceed(() => ({})));
+    const rawData = yield* loadStore(filePath);
     const validatedData = yield* decode(rawData).pipe(
       Effect.map((partial) => defaultsDeep<A>({}, partial, initialData)),
       Effect.catch((error) =>
         Effect.gen(function* () {
-          yield* Effect.logWarning(`Store validation failed for ${filePath}, merging with defaults`);
+          yield* Effect.logWarning(`Store validation failed for ${filePath}, using defaults`);
           yield* Effect.logDebug(error);
 
-          const partialDecode = Schema.decodeUnknownEffect(withOptionalFields(schema));
-          const partial = yield* partialDecode(rawData).pipe(Effect.orElseSucceed(() => ({})));
-
-          return defaultsDeep<A>({}, partial, initialData);
+          return defaultsDeep<A>({}, initialData);
         }),
       ),
     );
 
-    yield* Ref.set(dataRef, validatedData);
-
-    const save = Effect.gen(function* () {
-      const isDirtyValue = yield* Ref.getAndSet(dirtyRef, false);
-
-      if (!isDirtyValue) {
-        return;
-      }
-
-      const data = yield* Ref.get(dataRef);
-
-      const saveResult = yield* saveStore(filePath, schema, data).pipe(
-        Effect.catch((error) =>
-          Effect.gen(function* () {
-            yield* Ref.set(dirtyRef, true);
-            yield* Effect.logError(`Store auto-save failed for ${filePath}`, error);
-          }),
-        ),
-      );
-
-      return saveResult;
-    });
+    const dataRef = yield* Ref.make(validatedData);
 
     if (!isReadOnly) {
+      const encode = Schema.encodeEffect(schema);
+      const save = Effect.gen(function* () {
+        const isDirty = yield* Ref.getAndSet(dirtyRef, false);
+
+        if (!isDirty) {
+          return;
+        }
+
+        const data = yield* Ref.get(dataRef);
+
+        yield* saveStore(filePath, encode, data).pipe(
+          Effect.catch((error) =>
+            Effect.gen(function* () {
+              yield* Ref.set(dirtyRef, true);
+              yield* Effect.logError(`Store auto-save failed for ${filePath}`, error);
+            }),
+          ),
+        );
+      });
+
       yield* Effect.forkScoped(
         Effect.gen(function* () {
-          const delay = yield* Ref.get(delayRef);
-          yield* Effect.sleep(`${Math.max(1000, delay)} millis`);
+          yield* Effect.sleep(`${yield* Ref.get(delayRef)} millis`);
           yield* save;
         }).pipe(Effect.repeat(Schedule.forever)),
       );
 
-      yield* Effect.addFinalizer(() => save.pipe(Effect.ignore));
+      yield* Effect.addFinalizer(() => save);
     }
 
     return {
       get: Ref.get(dataRef),
-      set: (partial) =>
-        Effect.gen(function* () {
-          yield* Ref.update(dataRef, (current) => ({ ...current, ...partial }));
-          yield* Ref.set(dirtyRef, true);
-        }),
-      update: (f) =>
-        Effect.gen(function* () {
-          yield* Ref.update(dataRef, f);
-          yield* Ref.set(dirtyRef, true);
-        }),
+      set: (partial) => Ref.update(dataRef, (current) => ({ ...current, ...partial })).pipe(Effect.andThen(Ref.set(dirtyRef, true))),
+      update: (f) => Ref.update(dataRef, f).pipe(Effect.andThen(Ref.set(dirtyRef, true))),
       setDelay: (delayMs) => Ref.set(delayRef, Math.max(1000, delayMs)),
     } satisfies StoreClient<A>;
   });

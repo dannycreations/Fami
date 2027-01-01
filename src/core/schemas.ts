@@ -74,4 +74,4 @@ export const INITIAL_SESSION: Session = {
   bannedGameIds: [],
 };
 
-export class SessionStore extends Context.Service<SessionStore, StoreClient<Session>>()('@schemas/SessionStore') {}
+export class SessionStoreTag extends Context.Service<SessionStoreTag, StoreClient<Session>>()('@schemas/SessionStore') {}

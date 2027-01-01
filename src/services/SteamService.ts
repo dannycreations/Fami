@@ -1,11 +1,14 @@
-import { Cause, Context, Duration, Effect, Layer, Queue, Scope, Stream } from 'effect';
+import { Cause, Context, Duration, Effect, Layer, Queue, Schedule, Scope, Stream } from 'effect';
 import SteamUser from 'steam-user';
 import SteamCommunity from 'steamcommunity';
 
-import { retryOnTimeout, SteamError } from '../core/errors.js';
+import { SteamError } from '../core/errors.js';
 import { isTimeoutError } from '../structures/HttpClient.js';
 
 import type CSteamUser from 'steamcommunity/classes/CSteamUser.js';
+
+export type SteamId = NonNullable<SteamUser['steamID']>;
+export type SteamNativeError = Error & { readonly eresult?: number };
 
 export interface UserStatus {
   readonly persona_state: number | null;
@@ -18,7 +21,7 @@ export type SteamEvent =
     }
   | {
       readonly _tag: 'Error';
-      readonly error: Error & { readonly eresult?: number };
+      readonly error: SteamNativeError;
     }
   | {
       readonly _tag: 'RefreshToken';
@@ -32,7 +35,7 @@ export type SteamEvent =
     }
   | {
       readonly _tag: 'User';
-      readonly steamId: NonNullable<SteamUser['steamID']>;
+      readonly steamId: SteamId;
       readonly user: UserStatus;
     }
   | {
@@ -43,12 +46,12 @@ export type SteamEvent =
 
 export interface SteamClient {
   readonly events: Stream.Stream<SteamEvent, never>;
-  readonly steamID: Effect.Effect<NonNullable<SteamUser['steamID']> | null>;
+  readonly steamID: Effect.Effect<SteamId | null>;
   readonly logOn: (details: Parameters<SteamUser['logOn']>[0]) => Effect.Effect<void, SteamError | Cause.TimeoutError>;
   readonly getPersonas: (ids: ReadonlyArray<string>) => Effect.Effect<void>;
-  readonly getCommunityUser: (id: NonNullable<SteamUser['steamID']>) => Effect.Effect<CSteamUser | null>;
+  readonly getCommunityUser: (id: SteamId) => Effect.Effect<CSteamUser | null>;
   readonly getUserOwnedApps: (
-    id: NonNullable<SteamUser['steamID']>,
+    id: SteamId,
     options: SteamUser.GetUserOwnedAppsOptions,
   ) => Effect.Effect<SteamUser.UserOwnedApps, SteamError | Cause.TimeoutError>;
   readonly getProductInfo: (
@@ -65,7 +68,7 @@ const createEventStream = (user: SteamUser, community: SteamCommunity): Stream.S
       const emit = (event: SteamEvent) => Queue.offerUnsafe(queue, event);
 
       const onWebSession = (_sessionID: string, cookies: string[]) => community.setCookies(cookies);
-      const onUser = (steamId: NonNullable<SteamUser['steamID']>, user: Record<string, unknown>) =>
+      const onUser = (steamId: SteamId, user: Record<string, unknown>) =>
         emit({
           _tag: 'User',
           steamId,
@@ -76,7 +79,7 @@ const createEventStream = (user: SteamUser, community: SteamCommunity): Stream.S
         });
 
       const onLoggedOn = () => emit({ _tag: 'LoggedOn' });
-      const onError = (error: Error & { readonly eresult?: number }) => emit({ _tag: 'Error', error });
+      const onError = (error: SteamNativeError) => emit({ _tag: 'Error', error });
       const onRefreshToken = (token: string) => emit({ _tag: 'RefreshToken', token });
       const onSteamGuard = (domain: string | null, callback: (code: string) => void, lastCodeWrong: boolean) =>
         emit({ _tag: 'SteamGuard', domain, callback, lastCodeWrong });
@@ -103,10 +106,7 @@ const createEventStream = (user: SteamUser, community: SteamCommunity): Stream.S
         }),
       );
     }),
-  ).pipe(
-    Stream.tap((event) => Effect.logTrace(`Steam Event: ${event._tag}`, event)),
-    Stream.tapError((error) => Effect.logError('Steam event stream error', error)),
-  );
+  ).pipe(Stream.tap((event) => Effect.logTrace(`Steam Event: ${event._tag}`, event)));
 
 const createSteamClient = (dataDirectory: string): Effect.Effect<SteamClient, never, Scope.Scope> =>
   Effect.gen(function* () {
@@ -127,22 +127,19 @@ const createSteamClient = (dataDirectory: string): Effect.Effect<SteamClient, ne
       }),
     );
 
-    const wrapPromise = <A>(promise: () => Promise<A>, timeout: Duration.Input = '30 seconds'): Effect.Effect<A, SteamError | Cause.TimeoutError> => {
-      const effect = Effect.tryPromise({
+    const wrapPromise = <A>(promise: () => Promise<A>, timeout: Duration.Input = '30 seconds'): Effect.Effect<A, SteamError | Cause.TimeoutError> =>
+      Effect.tryPromise({
         try: promise,
         catch: (error): SteamError | Cause.TimeoutError => {
-          const err = error as Error & { readonly eresult?: number };
+          const err = error as SteamNativeError;
 
           if (isTimeoutError(err)) {
             return new Cause.TimeoutError();
           }
 
-          return new SteamError({ message: err.message, eresult: err.eresult, cause: error });
+          return new SteamError({ message: error instanceof Error ? error.message : String(error), eresult: err?.eresult, cause: error });
         },
-      });
-
-      return retryOnTimeout(effect.pipe(Effect.timeout(timeout)));
-    };
+      }).pipe(Effect.timeout(timeout), Effect.retry({ schedule: Schedule.recurs(3), while: isTimeoutError }));
 
     return {
       events: createEventStream(user, community),
@@ -159,7 +156,7 @@ const createSteamClient = (dataDirectory: string): Effect.Effect<SteamClient, ne
             resume(Effect.void);
           }
 
-          function onError(error: Error & { readonly eresult?: number }) {
+          function onError(error: SteamNativeError) {
             cleanup();
             resume(
               Effect.fail(

@@ -139,26 +139,29 @@ export const LoggerClientLayer = (options: LoggerOptions = {}): Layer.Layer<neve
         }
 
         const level = EFFECT_LEVEL_MAP[logLevel] ?? 'info';
+        let args = message;
+
         if (cause && cause.reasons.length > 0) {
-          const [failure] = cause.reasons.filter(Cause.isFailReason).map((reason) => reason.error);
+          args = [...message];
+          const failure = cause.reasons.find(Cause.isFailReason)?.error;
           const causePretty = { cause: Cause.pretty(cause) };
 
           if (isErrorLike<{ readonly cause: unknown }>(failure) && failure.cause) {
-            if (typeof failure.cause === 'object' && failure.cause !== null) {
-              message.push({ ...failure.cause, ...causePretty });
+            if (typeof failure.cause === 'object') {
+              args.push({ ...failure.cause, ...causePretty });
             } else if (typeof failure.cause === 'string') {
-              message[0] = `${message[0]} (${failure.cause})`;
-              message.push(causePretty);
+              args[0] = `${args[0]} (${failure.cause})`;
+              args.push(causePretty);
             } else {
-              message.push(causePretty);
+              args.push(causePretty);
             }
           } else {
-            message.push(causePretty);
+            args.push(causePretty);
           }
         }
 
         const logMethod = logger[level] as (...args: readonly unknown[]) => void;
-        logMethod.call(logger, ...message);
+        logMethod.call(logger, ...args);
       }),
       Logger.tracerLogger,
     ]),

@@ -1,4 +1,4 @@
-import { Data, Effect, Schedule } from 'effect';
+import { Data, Effect } from 'effect';
 
 import { isTimeoutError } from '../structures/HttpClient.js';
 
@@ -7,9 +7,6 @@ export class SteamError extends Data.TaggedError('SteamError')<{
   readonly eresult?: number;
   readonly cause?: unknown;
 }> {}
-
-export const retryOnTimeout = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-  Effect.retry(effect, { schedule: Schedule.recurs(3), while: isTimeoutError });
 
 export const catchAndLogUnlessTimeout =
   <B>(prefix: string, defaultValue: B) =>

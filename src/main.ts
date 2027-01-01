@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { Effect, Layer, Semaphore } from 'effect';
 
 import { ConfigSchema, ConfigStoreTag, INITIAL_CONFIG } from './core/schemas.js';
-import { RegistrationSemaphore } from './helpers/FreeGameHelper.js';
+import { FreeGamesPageCacheTag, makeFreeGamesPageCache, RegistrationSemaphoreTag } from './helpers/FreeGameHelper.js';
 import { HttpClientLayer } from './structures/HttpClient.js';
 import { LoggerClientLayer } from './structures/LoggerClient.js';
 import { cycleUntilMidnight, runMainCycle } from './structures/RuntimeClient.js';
@@ -23,18 +23,17 @@ const program = Effect.gen(function* () {
   yield* configStore.setDelay(config.refreshGames);
 
   const registrationSemaphore = yield* Semaphore.make(1);
+  const freeGamesPageCache = yield* makeFreeGamesPageCache;
 
   yield* Effect.all([cycleUntilMidnight, ...config.users.map((user) => runUserWorkflow(user))], {
     concurrency: 'unbounded',
-  }).pipe(Effect.provideService(RegistrationSemaphore, registrationSemaphore));
+  }).pipe(Effect.provideService(RegistrationSemaphoreTag, registrationSemaphore), Effect.provideService(FreeGamesPageCacheTag, freeGamesPageCache));
 });
 
 const logger = LoggerClientLayer();
 const configPath = join(process.cwd(), 'sessions', 'settings.json');
 
 runMainCycle(
-  program.pipe(
-    Effect.provide(Layer.mergeAll(HttpClientLayer, StoreClientLayer(ConfigStoreTag, configPath, ConfigSchema, INITIAL_CONFIG, 60_000), logger)),
-  ),
+  program.pipe(Effect.provide(Layer.mergeAll(HttpClientLayer, StoreClientLayer(ConfigStoreTag, configPath, ConfigSchema, INITIAL_CONFIG, 60_000)))),
   { logger },
 );

@@ -3,8 +3,8 @@ import { chalk } from '@vegapunk/utilities';
 import { Cause, Clock, Data, Deferred, Effect, Layer, Ref, Schedule, Stream } from 'effect';
 import SteamUser from 'steam-user';
 
-import { ConfigStoreTag, INITIAL_SESSION, SessionSchema, SessionStore } from '../core/schemas.js';
-import { collectFreeGames, FreeGamesPageCacheLayer } from '../helpers/FreeGameHelper.js';
+import { ConfigStoreTag, INITIAL_SESSION, SessionSchema, SessionStoreTag } from '../core/schemas.js';
+import { collectFreeGames } from '../helpers/FreeGameHelper.js';
 import { startIdleGames } from '../helpers/IdleGameHelper.js';
 import { collectOwnGames } from '../helpers/OwnGameHelper.js';
 import { SteamClientLayer, SteamClientTag } from '../services/SteamService.js';
@@ -21,67 +21,62 @@ class AuthError extends Data.TaggedError('AuthError')<{ readonly message: string
 const FAMILY_OFFLINE_GRACE_MS = 60_000;
 const COMMUNITY_CHECK_COOLDOWN_MS = 120_000;
 
-const whenLoggedOn =
-  (state: UserWorkflowState) =>
-  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-    Deferred.await(state.loggedOn).pipe(Effect.andThen(effect));
-
 const cycleCollector = (user: User, state: UserWorkflowState) =>
-  whenLoggedOn(state)(
-    Effect.gen(function* () {
-      yield* collectOwnGames(user);
-      yield* collectFreeGames(user);
-      yield* Effect.sleep('1 minute');
-    }),
-  ).pipe(Effect.repeat(Schedule.forever));
+  Deferred.await(state.loggedOn).pipe(
+    Effect.andThen(
+      Effect.gen(function* () {
+        yield* collectOwnGames(user);
+        yield* collectFreeGames(user);
+        yield* Effect.sleep('1 minute');
+      }).pipe(Effect.repeat(Schedule.forever)),
+    ),
+  );
 
 const cycleIdler = (user: User, steamClient: SteamClient, state: UserWorkflowState) =>
   Effect.gen(function* () {
-    const nextIdleTimeRef = yield* Ref.make(0);
-    const lastCommunityCheckRef = yield* Ref.make(0);
+    let nextIdleTime = 0;
+    let lastCommunityCheck = 0;
 
-    return yield* whenLoggedOn(state)(
-      Effect.gen(function* () {
-        const s = yield* state.get;
-        const now = yield* Clock.currentTimeMillis;
+    yield* Deferred.await(state.loggedOn);
+    yield* Effect.gen(function* () {
+      const s = yield* state.get;
+      const now = yield* Clock.currentTimeMillis;
 
-        if (isFamilyOnline(s.family)) {
-          yield* Ref.set(nextIdleTimeRef, now + FAMILY_OFFLINE_GRACE_MS);
-          if (s.isPlaying) {
-            yield* state.setGamesPlayed([]);
-          }
-          return;
+      if (isFamilyOnline(s.family)) {
+        nextIdleTime = now + FAMILY_OFFLINE_GRACE_MS;
+        if (s.isPlaying) {
+          yield* state.setGamesPlayed([]);
         }
+        return;
+      }
 
-        let isEnabled = s.isEnabled;
+      let isEnabled = s.isEnabled;
 
-        if (!isEnabled && !s.isPlaying && now - (yield* Ref.get(lastCommunityCheckRef)) >= COMMUNITY_CHECK_COOLDOWN_MS) {
-          yield* Ref.set(lastCommunityCheckRef, now);
+      if (!isEnabled && !s.isPlaying && now - lastCommunityCheck >= COMMUNITY_CHECK_COOLDOWN_MS) {
+        lastCommunityCheck = now;
 
-          const steamId = yield* steamClient.steamID;
-          const communityUser = steamId ? yield* steamClient.getCommunityUser(steamId) : null;
+        const steamId = yield* steamClient.steamID;
+        const communityUser = steamId ? yield* steamClient.getCommunityUser(steamId) : null;
 
-          if (communityUser && typeof communityUser.onlineState === 'string') {
-            isEnabled = communityUser.onlineState === 'offline';
-            yield* state.setEnabled(isEnabled);
-          }
+        if (communityUser && typeof communityUser.onlineState === 'string') {
+          isEnabled = communityUser.onlineState === 'offline';
+          yield* state.setEnabled(isEnabled);
         }
+      }
 
-        if (!isEnabled) {
-          yield* Ref.set(nextIdleTimeRef, 0);
-          if (s.isPlaying) {
-            yield* state.setGamesPlayed([]);
-          }
-          return;
+      if (!isEnabled) {
+        nextIdleTime = 0;
+        if (s.isPlaying) {
+          yield* state.setGamesPlayed([]);
         }
+        return;
+      }
 
-        if (now > (yield* Ref.get(nextIdleTimeRef))) {
-          const nextTime = yield* startIdleGames(user.username);
-          yield* Ref.set(nextIdleTimeRef, nextTime);
-          yield* state.setPlaying(true);
-        }
-      }),
-    ).pipe(Effect.repeat(Schedule.spaced('30 seconds')));
+      if (now > nextIdleTime) {
+        nextIdleTime = yield* startIdleGames(user.username);
+        yield* state.setPlaying(true);
+      }
+    }).pipe(Effect.repeat(Schedule.spaced('30 seconds')));
   });
 
 const tryLogin = (user: User, steamClient: SteamClient) =>
@@ -164,7 +159,11 @@ const createUserSession = (user: User) =>
         handleEvents,
         cycleCollector(user, state),
         cycleIdler(user, steamClient, state),
-        tryLogin(user, steamClient).pipe(Effect.andThen(Effect.never)),
+        // Defer login SteamErrors to handleEvents so handleError can clear tokens or wait before teardown.
+        tryLogin(user, steamClient).pipe(
+          Effect.andThen(Effect.never),
+          Effect.catchTag('SteamError', () => Effect.never),
+        ),
         watchdog,
       ],
       { concurrency: 'unbounded' },
@@ -181,20 +180,12 @@ export const runUserWorkflow = (user: User) =>
 
     yield* createUserSession(currentUser).pipe(
       Effect.provide(
-        Layer.mergeAll(
-          SteamClientLayer(sessionDir),
-          StoreClientLayer(SessionStore, sessionPath, SessionSchema, INITIAL_SESSION, 600_000),
-          FreeGamesPageCacheLayer,
-        ),
+        Layer.mergeAll(SteamClientLayer(sessionDir), StoreClientLayer(SessionStoreTag, sessionPath, SessionSchema, INITIAL_SESSION, 600_000)),
       ),
       Effect.tapError((error) =>
-        Effect.gen(function* () {
-          if (error instanceof AuthError) {
-            yield* Effect.logError(chalk`{bold.red ${user.username} authentication failed: ${error.message}. Stopping workflow.}`);
-          } else {
-            yield* Effect.logInfo(chalk`{yellow Retrying workflow for ${user.username}...}`);
-          }
-        }),
+        error instanceof AuthError
+          ? Effect.logError(chalk`{bold.red ${user.username} authentication failed: ${error.message}. Stopping workflow.}`)
+          : Effect.logInfo(chalk`{yellow Retrying workflow for ${user.username}...}`),
       ),
       Effect.retry({
         schedule: Schedule.spaced('10 seconds'),

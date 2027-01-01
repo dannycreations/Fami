@@ -1,30 +1,30 @@
-import type { Config, Game, User } from './schemas.js';
+import type { Config, User } from './schemas.js';
 
 const RATE_LIMIT_MIN_MS = 1_800_000;
 const EXCLUDED_GAME_NAME_PATTERN = /\b(?:Beta|Demo|P(?:laytest|TS)|Public (?:Beta|Test)|Test|Unstable)\b/i;
 
-export interface GameFilter {
-  readonly whitelist: ReadonlySet<number>;
-  readonly blacklist: ReadonlySet<number>;
-}
+export const getUserPreferences = (
+  config: Config,
+  user: User,
+  excludedIds?: Iterable<number>,
+): { readonly whitelist: Set<number>; readonly blacklist: Set<number> } => {
+  const whitelist = new Set(config.whitelistGameIds);
+  for (const id of user.whitelistGameIds ?? []) {
+    whitelist.add(id);
+  }
 
-export const getUserPreferences = (config: Config, user: User, bannedIds: Iterable<number> = []): GameFilter => ({
-  whitelist: new Set([...(config.whitelistGameIds ?? []), ...(user.whitelistGameIds ?? [])]),
-  blacklist: new Set([...(config.blacklistGameIds ?? []), ...(user.blacklistGameIds ?? []), ...bannedIds]),
-});
+  const blacklist = new Set(config.blacklistGameIds);
+  for (const id of user.blacklistGameIds ?? []) {
+    blacklist.add(id);
+  }
+  for (const id of excludedIds ?? []) {
+    blacklist.add(id);
+  }
 
-export const filterGames = (games: ReadonlyArray<Game>, filter: GameFilter): ReadonlyArray<Game> =>
-  games.filter((game) => {
-    if (filter.whitelist.has(game.appId)) {
-      return true;
-    }
+  return { whitelist, blacklist };
+};
 
-    if (filter.blacklist.has(game.appId)) {
-      return false;
-    }
-
-    return !EXCLUDED_GAME_NAME_PATTERN.test(game.name);
-  });
+export const isExcludedGameName = (name: string): boolean => EXCLUDED_GAME_NAME_PATTERN.test(name);
 
 export const parseAppIdsFromHtml = (html: string): ReadonlyArray<number> => {
   const ids = new Set<number>();

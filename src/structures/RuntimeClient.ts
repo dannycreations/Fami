@@ -2,7 +2,7 @@ import { ChildProcess, fork } from 'node:child_process';
 import process from 'node:process';
 import { chalk } from '@vegapunk/utilities';
 import { isObjectLike } from '@vegapunk/utilities/common';
-import { Cause, Data, Effect, Exit, Fiber, Layer, Ref } from 'effect';
+import { Cause, Data, Effect, Exit, Fiber, Layer } from 'effect';
 
 export interface RuntimeBridge {
   readonly runFork: <A, E, R>(effect: Effect.Effect<A, E, R>) => Fiber.Fiber<A, E>;
@@ -82,34 +82,23 @@ export const runMainCycle = <A, E, R>(program: Effect.Effect<A, E, R>, options: 
         process.exit(0);
       }
 
-      const cause = exitValue.cause;
-      const failures = cause.reasons.filter(Cause.isFailReason).map((reason) => reason.error);
-
-      let signalRestart = false;
-      let signalShutdown = false;
-      for (const failure of failures) {
-        if (!(isObjectLike(failure) && '_tag' in failure)) {
+      for (const reason of exitValue.cause.reasons) {
+        if (!Cause.isFailReason(reason)) {
           continue;
         }
 
-        if (failure._tag === 'RuntimeRestartSignal') {
-          signalRestart = true;
-          break;
-        } else if (failure._tag === 'RuntimeShutdownSignal') {
-          signalShutdown = true;
-          break;
+        if (reason.error instanceof RuntimeRestartSignal) {
+          process.send?.({ type: 'restart' });
+          process.exit(0);
+        }
+
+        if (reason.error instanceof RuntimeShutdownSignal) {
+          process.send?.({ type: 'shutdown' });
+          process.exit(0);
         }
       }
 
-      if (signalRestart) {
-        process.send?.({ type: 'restart' });
-        process.exit(0);
-      } else if (signalShutdown) {
-        process.send?.({ type: 'shutdown' });
-        process.exit(0);
-      }
-
-      yield* Effect.logError(chalk`{bold.red System encountered an error}`, cause);
+      yield* Effect.logError(chalk`{bold.red System encountered an error}`, exitValue.cause);
       process.exit(1);
     });
 
@@ -141,12 +130,8 @@ export const runMainCycle = <A, E, R>(program: Effect.Effect<A, E, R>, options: 
       let resolved = false;
 
       const handleMessage = (message: unknown) => {
-        if (isObjectLike(message) && 'type' in message) {
-          if (message.type === 'restart') {
-            action = 'restart';
-          } else if (message.type === 'shutdown') {
-            action = 'shutdown';
-          }
+        if (isObjectLike(message) && 'type' in message && (message.type === 'restart' || message.type === 'shutdown')) {
+          action = message.type;
         }
       };
 
@@ -176,7 +161,7 @@ export const runMainCycle = <A, E, R>(program: Effect.Effect<A, E, R>, options: 
   };
 
   const parentMain = Effect.gen(function* () {
-    const restartTimesRef = yield* Ref.make<readonly number[]>([]);
+    let restartTimes: number[] = [];
     const currentChildRef = { current: null as ChildProcess | null };
     let cooldownHours = 1;
 
@@ -221,27 +206,26 @@ export const runMainCycle = <A, E, R>(program: Effect.Effect<A, E, R>, options: 
         }
 
         if (action === 'restart' || code === 0) {
-          yield* Ref.set(restartTimesRef, []);
+          restartTimes = [];
           cooldownHours = 1;
           continue;
         }
 
         const now = Date.now();
-        const restartTimes = yield* Ref.get(restartTimesRef);
-        const nextRestarts = [...restartTimes.filter((t) => now - t < intervalMs), now];
-        yield* Ref.set(restartTimesRef, nextRestarts);
+        restartTimes = restartTimes.filter((t) => now - t < intervalMs);
+        restartTimes.push(now);
 
-        if (nextRestarts.length >= maxRestarts) {
+        if (restartTimes.length >= maxRestarts) {
           yield* Effect.logWarning(
-            chalk`{bold.red System crashed ${nextRestarts.length} times. Cooling down for ${cooldownHours}h before restarting...}`,
+            chalk`{bold.red System crashed ${restartTimes.length} times. Cooling down for ${cooldownHours}h before restarting...}`,
           );
           yield* Effect.sleep(`${cooldownHours} hours`);
-          yield* Ref.set(restartTimesRef, []);
+          restartTimes = [];
           cooldownHours = Math.min(cooldownHours * 2, 24);
           continue;
         }
 
-        yield* Effect.logInfo(chalk`{bold.yellow Restarting in ${restartDelayMs / 1000}s (${nextRestarts.length}/${maxRestarts})...}`);
+        yield* Effect.logInfo(chalk`{bold.yellow Restarting in ${restartDelayMs / 1000}s (${restartTimes.length}/${maxRestarts})...}`);
         yield* Effect.sleep(`${restartDelayMs} millis`);
       }
     } finally {

@@ -75,81 +75,74 @@ const makeHttpClient = Effect.gen(function* () {
   const gotInstance: Got = got.bind(got);
   const userAgent = new UserAgent({ deviceCategory: 'desktop' }).toString();
 
-  const requestFn = <T = string>(options: string | DefaultOptions): Effect.Effect<Response<T>, HttpClientError> =>
-    Effect.gen(function* () {
-      const isString = typeof options === 'string';
-      const payload: DefaultOptions = isString ? { url: options } : options;
+  const requestFn = <T = string>(options: string | DefaultOptions): Effect.Effect<Response<T>, HttpClientError> => {
+    const isString = typeof options === 'string';
+    const payload: DefaultOptions = isString ? { url: options } : options;
 
-      const headers = { 'user-agent': userAgent, ...payload.headers };
-      const retryCount = isString ? 3 : (payload.retry ?? 3);
-      const { initial = 10_000, transmission = 30_000, total = 60_000 } = payload.timeout || {};
+    const headers = { 'user-agent': userAgent, ...payload.headers };
+    const retryCount = isString ? 3 : (payload.retry ?? 3);
+    const { initial = 10_000, transmission = 30_000, total = 60_000 } = payload.timeout || {};
 
-      const response = yield* Effect.callback<Response<T>, HttpClientError>((resume) => {
-        const promise = gotInstance({
-          ...payload,
-          headers,
-          http2: true,
-          retry: 0,
-          timeout: {
-            lookup: initial,
-            connect: initial,
-            secureConnect: initial,
-            socket: transmission,
-            response: transmission,
-            send: transmission,
-            request: total,
-          },
-          resolveBodyOnly: false,
-        }) as CancelableRequest<Response<T>>;
+    return Effect.callback<Response<T>, HttpClientError>((resume) => {
+      const promise = gotInstance({
+        ...payload,
+        headers,
+        http2: true,
+        retry: 0,
+        timeout: {
+          lookup: initial,
+          connect: initial,
+          secureConnect: initial,
+          socket: transmission,
+          response: transmission,
+          send: transmission,
+          request: total,
+        },
+        resolveBodyOnly: false,
+      }) as CancelableRequest<Response<T>>;
 
-        promise.then(
-          (response) => resume(Effect.succeed(response)),
-          (cause) =>
-            resume(
-              Effect.fail(
-                new HttpClientError({
-                  message: cause.message || 'Request failed',
-                  code: cause.code,
-                  status: cause.response?.statusCode,
-                  cause,
-                }),
-              ),
+      promise.then(
+        (response) => resume(Effect.succeed(response)),
+        (cause) =>
+          resume(
+            Effect.fail(
+              new HttpClientError({
+                message: cause.message || 'Request failed',
+                code: cause.code,
+                status: cause.response?.statusCode,
+                cause,
+              }),
             ),
-        );
-
-        return Effect.sync(() => {
-          promise.cancel();
-        });
-      }).pipe(
-        Effect.timeout(`${total * 2} millis`),
-        Effect.mapError((error) => (Cause.isTimeoutError(error) ? new HttpClientError({ message: 'Request timed out', code: 'ETIMEDOUT' }) : error)),
-        Effect.retry({
-          while: isNetworkError,
-          schedule: retryCount < 0 ? Schedule.forever : Schedule.recurs(retryCount),
-        }),
+          ),
       );
 
-      return response;
-    });
-
-  const waitForConnectionFn = (total?: number): Effect.Effect<void> =>
-    Effect.gen(function* () {
-      const retryMs = total ?? 10_000;
-
-      const checkGoogle = Effect.promise(() => lookup('google.com'));
-
-      const checkApple = requestFn({
-        url: 'https://captive.apple.com/hotspot-detect.html',
-        headers: { 'user-agent': 'CaptiveNetworkSupport/1.0 wispr' },
-        timeout: { total: retryMs },
+      return Effect.sync(() => {
+        promise.cancel();
       });
+    }).pipe(
+      Effect.timeout(`${total * 2} millis`),
+      Effect.mapError((error) => (Cause.isTimeoutError(error) ? new HttpClientError({ message: 'Request timed out', code: 'ETIMEDOUT' }) : error)),
+      Effect.retry({
+        while: isNetworkError,
+        schedule: retryCount < 0 ? Schedule.forever : Schedule.recurs(retryCount),
+      }),
+    );
+  };
 
-      yield* Effect.firstSuccessOf([checkGoogle, checkApple]).pipe(
-        Effect.sandbox,
-        Effect.retry(Schedule.spaced(`${retryMs} millis`)),
-        Effect.catch(() => Effect.void),
-      );
+  const waitForConnectionFn = (total?: number): Effect.Effect<void> => {
+    const retryMs = total ?? 10_000;
+
+    const checkGoogle = Effect.tryPromise(() => lookup('google.com'));
+
+    const checkApple = requestFn({
+      url: 'https://captive.apple.com/hotspot-detect.html',
+      headers: { 'user-agent': 'CaptiveNetworkSupport/1.0 wispr' },
+      retry: 0,
+      timeout: { total: retryMs },
     });
+
+    return Effect.firstSuccessOf([checkGoogle, checkApple]).pipe(Effect.retry(Schedule.spaced(`${retryMs} millis`)), Effect.ignore);
+  };
 
   return {
     request: requestFn,
